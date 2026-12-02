@@ -27,5 +27,22 @@
   "confirm": "OK",
   "notFound": "Session not found in the session manager",
   "hint": "The tab bar only shows sessions you opened. Click + to create one, or open others from the session manager.",
-  "arrowHint": "Ctrl+Alt+Left/Right to switch, Ctrl+Alt+1~9 to jump, Ctrl+Alt+T for new"
+  "arrowHint": "Ctrl+Alt+Left/Right to switch, Ctrl+Alt+1~9 to jump, Ctrl+Alt+T for new",
+  "diagnose": "Check compatibility",
+  "diagnoseCopy": "Copy diagnostics",
+  "diagnoseCopied": "Copied",
+  "diagTitle": "Agent Session Tabs diagnostics",
+  "diagPanel": "Agent panel on the page",
+  "diagHeader": "Panel header (.block__icons)",
+  "diagTitleEl": "Panel title (.agent-chat__title)",
+  "diagMenuBtn": "Session menu button",
+  "diagNewBtn": "New session button",
+  "diagPopup": "Open session popup",
+  "diagInstance": "Panel instance",
+  "diagActive": "Current session guess",
+  "diagUnsaved": "unsaved new session",
+  "diagSessions": "lsSessions API",
+  "diagYes": "found",
+  "diagNo": "not found",
+  "diagNone": "none"
 }

@@ -22,10 +22,18 @@ const NEW_BTN_SELECTOR = '.block__icon[data-type="new-session"]';
 const MENU_BTN_SELECTOR = '.block__icon[data-type="session-menu"]';
 const ITEM_SELECTOR = ".b3-list-item";
 
+// 与 plugin.json 的 version 保持一致，诊断信息里用。
+const PLUGIN_VERSION = "0.2.1";
+
 const COMPACT_WIDTH = 360;
 const MAX_RETRY = 20;
 const OBSERVE_THROTTLE = 300;
 const REQUEST_TIMEOUT = 12000;
+// 分页拉取全部会话：单页条数、最多翻多少页（防止 total 异常时死循环）。
+const SESSIONS_PAGE_SIZE = 100;
+const SESSIONS_MAX_PAGES = 50;
+// 单页拉取失败时的重试次数，避免一轮刷新耗时失控。
+const SESSIONS_PAGE_RETRY = 2;
 
 const DEFAULT_SETTINGS = {
     pollInterval: 15,
@@ -63,6 +71,23 @@ const FALLBACK_LABELS = {
     notFound: "未在会话管理中找到该会话",
     hint: "页签栏只显示你打开过的会话。点击「＋」新建，或从「会话管理」打开其他会话。",
     arrowHint: "Ctrl+Alt+←/→ 切换页签，Ctrl+Alt+1~9 跳转，Ctrl+Alt+T 新建会话",
+    diagnose: "检查兼容性",
+    diagnoseCopy: "复制诊断结果",
+    diagnoseCopied: "已复制",
+    diagTitle: "Agent Session Tabs 兼容性诊断",
+    diagPanel: "页面里的智能体面板",
+    diagHeader: "面板顶栏（.block__icons）",
+    diagTitleEl: "面板标题（.agent-chat__title）",
+    diagMenuBtn: "会话管理按钮",
+    diagNewBtn: "新建会话按钮",
+    diagPopup: "当前打开的会话浮层",
+    diagInstance: "面板实例",
+    diagActive: "当前会话判定",
+    diagUnsaved: "未保存新会话",
+    diagSessions: "lsSessions 接口",
+    diagYes: "找到",
+    diagNo: "未找到",
+    diagNone: "无",
 };
 
 function sleep(ms) {
@@ -132,6 +157,9 @@ class AgentTabBar {
         this.toggleLabel = null;
         this.sessions = [];
         this.activeId = "";
+        // 最近一次确认过的会话 id。findInstance() 拿不到时用它兜底，
+        // 比标题全等匹配可靠得多（同名会话、重命名都不会错）。
+        this.lastKnownSessionId = "";
         this.unread = new Set();
         this.refreshing = false;
         this.switching = false;
@@ -144,6 +172,10 @@ class AgentTabBar {
         this.suppressClick = false;
         this.resizeObserver = null;
         this.resizeTimer = 0;
+        // 上一次已经 warn 过的原因，避免 20 次重试刷屏。
+        this.warned = new Set();
+        // 最近一轮 lsSessions 的结果，给「检查兼容性」用。
+        this.lastFetch = {code: null, total: 0, pages: 0, complete: false, at: 0};
 
         this.onClick = this.onClick.bind(this);
         this.onContextMenu = this.onContextMenu.bind(this);
@@ -173,8 +205,11 @@ class AgentTabBar {
         }
         const header = this.panel.querySelector(HEADER_SELECTOR);
         if (!header) {
+            this.warnOnce("mount-header", "面板里找不到顶栏 " + HEADER_SELECTOR +
+                "，无法插入页签栏。面板 class =", this.panel.className);
             return false;
         }
+        this.clearWarn("mount-header");
         if (!this.el) {
             this.createElement();
         }
@@ -290,12 +325,28 @@ class AgentTabBar {
         }
         this.refreshing = true;
         try {
-            const response = await post(API + "/lsSessions", {page: 1, pageSize: 100, keyword: ""});
-            if (this.destroyed || !response || response.code !== 0 || !response.data) {
+            const result = await this.fetchAllSessions();
+            if (this.destroyed) {
                 return;
             }
-            const list = Array.isArray(response.data.sessions) ? response.data.sessions : [];
-            this.applySessions(list, Number(response.data.total) || list.length);
+            this.lastFetch = {
+                code: result.code,
+                total: result.total,
+                pages: result.pages,
+                complete: result.complete,
+                at: Date.now(),
+            };
+            if (result.code !== 0) {
+                this.warnOnce("lsSessions-code-" + result.code,
+                    "lsSessions 返回异常，code =", result.code, "msg =", result.msg || "");
+                return;
+            }
+            if (!result.complete) {
+                this.warnOnce("lsSessions-partial-" + result.pages,
+                    "会话列表只拉到", result.sessions.length, "/", result.total,
+                    "条（", result.pages, "页），页签可能不完整");
+            }
+            this.applySessions(result.sessions, result.total, result.complete);
             this.plugin.markInitialized();
             const changed = this.resolveActive();
             this.render(changed);
@@ -304,7 +355,63 @@ class AgentTabBar {
         }
     }
 
-    applySessions(list, total) {
+    /**
+     * 分页拉取全部会话。
+     * lsSessions 是标准分页接口，只拉第一页会让第 101 个之后的会话从页签栏里静默消失，
+     * 所以这里循环翻页直到凑满 total。单页失败会重试，仍失败则带着已拿到的部分返回。
+     */
+    async fetchAllSessions() {
+        const collected = new Map();
+        let total = 0;
+        let pages = 0;
+        let code = 0;
+        let msg = "";
+        for (let page = 1; page <= SESSIONS_MAX_PAGES; page++) {
+            let response = null;
+            for (let attempt = 0; attempt <= SESSIONS_PAGE_RETRY; attempt++) {
+                response = await post(API + "/lsSessions", {
+                    page,
+                    pageSize: SESSIONS_PAGE_SIZE,
+                    keyword: "",
+                });
+                if (response && response.code === 0 && response.data) {
+                    break;
+                }
+                if (attempt < SESSIONS_PAGE_RETRY) {
+                    await sleep(120 * (attempt + 1));
+                }
+            }
+            if (!response || response.code !== 0 || !response.data) {
+                code = response && typeof response.code === "number" ? response.code : -1;
+                msg = (response && response.msg) || "";
+                break;
+            }
+            pages = page;
+            const list = Array.isArray(response.data.sessions) ? response.data.sessions : [];
+            const reported = Number(response.data.total);
+            if (Number.isFinite(reported) && reported > 0) {
+                total = reported;
+            }
+            let added = 0;
+            for (const session of list) {
+                const id = String((session && session.id) || "");
+                if (id && !collected.has(id)) {
+                    collected.set(id, session);
+                    added++;
+                }
+            }
+            // total 未知、本页为空、或本页没有带来新条目，都说明已经到底。
+            if (!list.length || !added || (total > 0 && collected.size >= total)) {
+                break;
+            }
+        }
+        const sessions = Array.from(collected.values());
+        // 接口没给 total 时，翻页循环只有「到底了」才会提前 break，所以拿到内容就算完整。
+        const complete = total > 0 ? sessions.length >= total : pages > 0;
+        return {sessions, total: total || sessions.length, pages, complete, code, msg};
+    }
+
+    applySessions(list, total, complete) {
         const previous = new Map(this.sessions.map((item) => [item.id, item]));
         for (const session of list) {
             const old = previous.get(session.id);
@@ -328,23 +435,44 @@ class AgentTabBar {
                 this.unread.delete(session.id);
             }
         }
-        // 仅在确实拿到全部会话时，才丢弃已不存在的记录，避免分页结果误删页签。
-        if (total <= list.length) {
-            const known = new Set(this.sessions.map((session) => session.id));
-            const pins = this.plugin.state.pins.filter((id) => known.has(id));
-            const openTabs = this.plugin.state.openTabs.filter((id) => known.has(id));
-            let changed = false;
-            if (pins.length !== this.plugin.state.pins.length) {
-                this.plugin.state.pins = pins;
-                changed = true;
-            }
-            if (openTabs.length !== this.plugin.state.openTabs.length) {
-                this.plugin.state.openTabs = openTabs;
-                changed = true;
-            }
-            if (changed) {
-                this.plugin.queueSave();
-            }
+        // 只有确认拿到了全部会话，才丢弃已不存在的记录，否则分页结果会误删页签。
+        if (!complete) {
+            return;
+        }
+        const known = new Set(this.sessions.map((session) => session.id));
+        const pins = this.plugin.state.pins.filter((id) => known.has(id));
+        const openTabs = this.plugin.state.openTabs.filter((id) => known.has(id));
+        let changed = false;
+        if (pins.length !== this.plugin.state.pins.length) {
+            this.plugin.state.pins = pins;
+            changed = true;
+        }
+        if (openTabs.length !== this.plugin.state.openTabs.length) {
+            this.plugin.state.openTabs = openTabs;
+            changed = true;
+        }
+        if (changed) {
+            this.plugin.queueSave();
+        }
+    }
+
+    /**
+     * 同一类失败只 warn 一次，避免轮询与 20 次 mount 重试把控制台刷满。
+     * 恢复正常时用 clearWarn() 清掉记录，这样下次再坏还会重新报。
+     */
+    warnOnce(reason, ...args) {
+        if (this.warned.has(reason)) {
+            return;
+        }
+        this.warned.add(reason);
+        console.warn("[agent-tabs]", ...args);
+    }
+
+    clearWarn(reason) {
+        if (reason) {
+            this.warned.delete(reason);
+        } else {
+            this.warned.clear();
         }
     }
 
@@ -357,6 +485,7 @@ class AgentTabBar {
         this.instance = null;
         const layout = window.siyuan && window.siyuan.layout;
         if (!layout || typeof layout !== "object") {
+            this.warnOnce("instance-layout", "window.siyuan.layout 不可用，无法读取当前会话 id");
             return null;
         }
         const docks = [layout.leftDock, layout.rightDock, layout.bottomDock];
@@ -369,45 +498,99 @@ class AgentTabBar {
                 const candidate = data[key];
                 if (candidate && candidate.panelElement === this.panel) {
                     this.instance = candidate;
+                    this.clearWarn("instance-miss");
+                    this.clearWarn("instance-layout");
                     return candidate;
                 }
             }
         }
+        this.warnOnce("instance-miss", "在左侧/右侧/底部停靠栏里都没有找到当前智能体面板实例，" +
+            "当前会话只能靠兜底逻辑判断");
         return null;
     }
 
     /**
-     * 只在「当前会话真的发生变化」时补页签，这代表用户切到了该会话。
-     * 不再「发现没页签就补」，否则关闭页签会被下一轮轮询立即加回来。
+     * 从已打开的原生会话浮层里读会话 id。
+     * 只读已经存在的浮层，绝不主动打开——轮询每 15 秒一次，主动打开会闪菜单、抢焦点。
+     * 优先 .b3-menu__checked（highlightCurrent 按 data-id 精确插入的勾选图标），
+     * 不认 b3-list-item--focus：浮层首屏为空或当前会话不在前 30 条时，原生会把第一项强制标成 focus。
+     */
+    readPopupActiveId() {
+        const popup = document.querySelector(POPUP_SELECTOR);
+        if (!popup) {
+            return "";
+        }
+        const checked = popup.querySelector(".b3-menu__checked");
+        if (checked) {
+            const item = checked.closest(ITEM_SELECTOR + "[data-id]");
+            const id = item && item.getAttribute("data-id");
+            if (id) {
+                return id;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 当前会话推断，按可靠性从高到低：
+     * 1. 面板实例的 sessionId，但必须真实存在于会话列表里——
+     *    面板刚初始化时原生会给一个还没保存的临时 sessionId，直接采信会让所有页签都不高亮；
+     * 2. 插件自己记下的最近一次确认值（切换页签、原生浮层点选、新建会话时写入）；
+     * 3. 已打开的原生浮层里的勾选项；
+     * 4. 标题全等匹配，只在前面全部失效时兜底。
      */
     resolveActive() {
+        const next = this.detectActiveId();
+        if (!next) {
+            return false;
+        }
+        this.lastKnownSessionId = next;
+        if (next === this.activeId) {
+            return false;
+        }
+        this.activeId = next;
+        // 切到某个会话本身就是「打开」它。
+        this.unread.delete(next);
+        this.plugin.openTab(next);
+        return true;
+    }
+
+    detectActiveId() {
+        const known = new Set(this.sessions.map((session) => session.id));
         const instance = this.findInstance();
-        if (instance && typeof instance.sessionId === "string") {
-            const next = instance.sessionId;
-            if (next === this.activeId) {
-                return false;
-            }
-            this.activeId = next;
-            if (next) {
-                // 切到某个会话本身就是「打开」它。
-                this.unread.delete(next);
-                this.plugin.openTab(next);
-            }
-            return true;
+        const instanceId = instance && typeof instance.sessionId === "string" ? instance.sessionId : "";
+        if (instanceId && known.has(instanceId)) {
+            return instanceId;
+        }
+        if (instanceId) {
+            this.warnOnce("instance-unsaved",
+                "面板实例的 sessionId 不在会话列表里（未保存的新会话？），暂时改用兜底判断：", instanceId);
+        } else {
+            this.clearWarn("instance-unsaved");
+        }
+        if (this.lastKnownSessionId && known.has(this.lastKnownSessionId)) {
+            return this.lastKnownSessionId;
+        }
+        const popupId = this.readPopupActiveId();
+        if (popupId && known.has(popupId)) {
+            return popupId;
         }
         const titleEl = this.panel.querySelector(TITLE_SELECTOR);
         const title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : "";
         if (!title) {
-            return false;
+            this.warnOnce("active-title", "面板标题 " + TITLE_SELECTOR + " 读不到文本，无法兜底判断当前会话");
+            return "";
         }
+        this.clearWarn("active-title");
         const matches = this.sessions.filter((session) => session.title === title);
-        if (matches.length === 1 && matches[0].id !== this.activeId) {
-            this.activeId = matches[0].id;
-            this.unread.delete(matches[0].id);
-            this.plugin.openTab(matches[0].id);
-            return true;
+        if (matches.length === 1) {
+            return matches[0].id;
         }
-        return false;
+        if (matches.length > 1) {
+            this.warnOnce("active-title-dup", "有 " + matches.length +
+                " 个会话同名「" + title + "」，标题兜底无法判断，改用会话管理里的选择");
+        }
+        return "";
     }
 
     /* ---------- 页签集合 ---------- */
@@ -736,6 +919,8 @@ class AgentTabBar {
     async switchByClick(id) {
         const button = this.panel.querySelector(MENU_BTN_SELECTOR);
         if (!button) {
+            this.warnOnce("menu-btn-miss", "面板里找不到会话管理按钮 " + MENU_BTN_SELECTOR +
+                "，无法用点击的方式切换会话");
             return false;
         }
         let popup = document.querySelector(POPUP_SELECTOR);
@@ -773,6 +958,8 @@ class AgentTabBar {
             }
             await sleep(40);
         }
+        this.warnOnce("popup-timeout", "点了会话菜单按钮后 " + timeout + "ms 内没有出现会话浮层 " +
+            POPUP_SELECTOR + "，切换功能会退回会话管理列表");
         return null;
     }
 
@@ -789,16 +976,24 @@ class AgentTabBar {
         const session = this.sessions.find((entry) => entry.id === id);
         const input = popup.querySelector(SEARCH_SELECTOR);
         if (!input || !session || !session.title) {
+            this.warnOnce("item-miss-" + id, "会话浮层里找不到 " + id +
+                "（" + (session ? "有标题，但搜索框不存在" : "会话列表里没有这条记录") + "）");
             return null;
         }
         input.value = session.title;
         input.dispatchEvent(new Event("input", {bubbles: true}));
         await sleep(500);
-        return popup.querySelector(selector);
+        const found = popup.querySelector(selector);
+        if (!found) {
+            this.warnOnce("item-still-miss-" + id, "按标题「" + session.title +
+                "」搜索后仍然找不到该会话，可能已被删除");
+        }
+        return found;
     }
 
     setActive(id) {
         this.activeId = id;
+        this.lastKnownSessionId = id;
         this.unread.delete(id);
         // 主动切到这个会话，就视为打开它的页签。
         this.plugin.openTab(id);
@@ -817,6 +1012,8 @@ class AgentTabBar {
         }
         button.click();
         this.activeId = "";
+        // 新会话的 id 是原生临时生成的，刷新拿到真实列表前不能拿它判断高亮。
+        this.lastKnownSessionId = "";
         this.unread.clear();
         window.setTimeout(() => {
             if (!this.destroyed) {
@@ -869,6 +1066,8 @@ class AgentTabBar {
             return;
         }
         // 只补页签，不改 activeId：原生切换是异步的，抢跑会让下一轮轮询把旧会话又加回来。
+        // 但这是一次明确的用户点选，记下来当作「当前会话」的已知值，供实例读不到 id 时兜底。
+        this.lastKnownSessionId = id;
         this.plugin.openTab(id);
         this.unread.delete(id);
         this.render(true);
@@ -1296,6 +1495,8 @@ module.exports = class AgentSessionTabs extends Plugin {
             labels[key] = (typeof value === "string" && value) ? value : FALLBACK_LABELS[key];
         }
         this.L = labels;
+        // 思源基类不暴露 manifest，版本号只能自己写死在顶部常量里。
+        this.version = PLUGIN_VERSION;
     }
 
     /* ---------- 持久化 ---------- */
@@ -1478,7 +1679,10 @@ module.exports = class AgentSessionTabs extends Plugin {
             this.ensureRetry++;
             this.scheduleEnsure();
         } else {
+            // 重试到头仍然插不进去，说明面板结构与插件预期不一致，静默下去用户只会觉得「坏了」。
             this.ensureRetry = 0;
+            console.warn("[agent-tabs] 连续 " + MAX_RETRY + " 次都未能把页签栏插入面板 " +
+                PANEL_SELECTOR + "，本次不再重试。可在插件设置里点「检查兼容性」查看是哪一层选择器失效");
         }
     }
 
@@ -1546,6 +1750,70 @@ module.exports = class AgentSessionTabs extends Plugin {
 
     /* ---------- 设置 ---------- */
 
+    /**
+     * 兼容性诊断：把每一层选择器的命中情况和最近一次 lsSessions 的结果摊开，
+     * 思源升级后用户点一下就能把结果贴出来，不用靠猜。
+     */
+    collectDiagnostics() {
+        const L = this.L;
+        const panel = document.querySelector(PANEL_SELECTOR);
+        const lines = [];
+        const add = (label, value, ok) => {
+            lines.push({label, value, ok});
+        };
+        const hit = (selector, scope) => {
+            const root = scope || document;
+            return root.querySelector(selector);
+        };
+
+        add(L.diagPanel, panel ? "OK" : L.diagNo, !!panel);
+        if (!panel) {
+            return {lines, text: this.formatDiagnostics(lines)};
+        }
+
+        add(L.diagHeader, hit(HEADER_SELECTOR, panel) ? "OK" : L.diagNo, !!hit(HEADER_SELECTOR, panel));
+        const titleEl = hit(TITLE_SELECTOR, panel);
+        add(L.diagTitleEl, titleEl ? "OK" : L.diagNo, !!titleEl);
+        const menuBtn = hit(MENU_BTN_SELECTOR, panel);
+        add(L.diagMenuBtn, menuBtn ? "OK" : L.diagNo, !!menuBtn);
+        const newBtn = hit(NEW_BTN_SELECTOR, panel);
+        add(L.diagNewBtn, newBtn ? "OK" : L.diagNo, !!newBtn);
+        const popup = document.querySelector(POPUP_SELECTOR);
+        add(L.diagPopup, popup ? "OK" : L.diagNone, !!popup);
+
+        const bar = this.tabBar;
+        const instance = bar ? bar.findInstance() : null;
+        const known = bar ? new Set(bar.sessions.map((item) => item.id)) : new Set();
+        const instanceId = instance && instance.sessionId ? instance.sessionId : "";
+        // 未保存的新会话 id 是原生临时生成的，不在列表里但并不是故障，单独标出来免得误判。
+        const instanceValue = !instance ? L.diagNo
+            : (instanceId || L.diagNone) + (instanceId && !known.has(instanceId) ? " · " + L.diagUnsaved : "");
+        add(L.diagInstance, instanceValue, !!instance && (!instanceId || known.has(instanceId)));
+        const activeId = bar ? (bar.activeId || L.diagNone) : L.diagNone;
+        add(L.diagActive, activeId, !!activeId && activeId !== L.diagNone);
+
+        const last = bar && bar.lastFetch ? bar.lastFetch : null;
+        if (last && last.at) {
+            const value = bar.sessions.length + " / " + last.total +
+                (last.complete ? "" : " (" + last.pages + "p)") + " · code " + last.code;
+            add(L.diagSessions, value, last.code === 0 && last.complete);
+        } else {
+            add(L.diagSessions, L.diagNone, false);
+        }
+
+        return {lines, text: this.formatDiagnostics(lines)};
+    }
+
+    formatDiagnostics(lines) {
+        const head = "[agent-tabs] " + (this.L.diagTitle || "diagnostics") +
+            " · SiYuan " + ((window.siyuan && window.siyuan.config && window.siyuan.config.system &&
+                window.siyuan.config.system.kernelVersion) || "?") +
+            " · plugin " + (this.version || "?");
+        const body = lines.map((line) => (line.ok ? "  [ok]   " : "  [fail] ") +
+            line.label + ": " + line.value).join("\n");
+        return head + "\n" + body;
+    }
+
     openSettings() {
         const L = this.L;
         const settings = this.settings;
@@ -1564,7 +1832,46 @@ module.exports = class AgentSessionTabs extends Plugin {
                     (settings.hotkeys ? " checked" : "") + ">") +
                 '<div class="agent-tabs-settings__hint">' + escapeHtml(L.hint) + "</div>" +
                 '<div class="agent-tabs-settings__hint">' + escapeHtml(L.arrowHint) + "</div>" +
+                '<div class="agent-tabs-settings__actions">' +
+                '<button class="b3-button b3-button--outline" data-action="diagnose">' +
+                escapeHtml(L.diagnose) + "</button>" +
+                '<button class="b3-button b3-button--text fn__none" data-action="copy">' +
+                escapeHtml(L.diagnoseCopy) + "</button>" +
+                "</div>" +
+                '<pre class="agent-tabs-settings__diag fn__none"></pre>' +
                 "</div>",
+        });
+        const diagBox = dialog.element.querySelector(".agent-tabs-settings__diag");
+        const copyButton = dialog.element.querySelector('[data-action="copy"]');
+        let diagText = "";
+        dialog.element.addEventListener("click", async (event) => {
+            const target = event.target instanceof Element ? event.target : null;
+            const button = target && target.closest("[data-action]");
+            if (!button) {
+                return;
+            }
+            const action = button.getAttribute("data-action");
+            if (action === "diagnose") {
+                const result = this.collectDiagnostics();
+                diagText = result.text;
+                diagBox.textContent = diagText;
+                diagBox.classList.remove("fn__none");
+                copyButton.classList.remove("fn__none");
+                console.log(diagText);
+                return;
+            }
+            if (action === "copy") {
+                if (!diagText) {
+                    return;
+                }
+                try {
+                    await navigator.clipboard.writeText(diagText);
+                    showMessage(L.diagnoseCopied, 2000);
+                } catch (error) {
+                    console.warn("[agent-tabs] 复制诊断结果失败:", error);
+                    showMessage(diagText, 6000);
+                }
+            }
         });
         dialog.element.addEventListener("change", (event) => {
             const input = event.target;

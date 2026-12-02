@@ -27,5 +27,22 @@
   "confirm": "确定",
   "notFound": "未在会话管理中找到该会话",
   "hint": "页签栏只显示你打开过的会话。点击「＋」新建，或从「会话管理」打开其他会话。",
-  "arrowHint": "Ctrl+Alt+←/→ 切换页签，Ctrl+Alt+1~9 跳转，Ctrl+Alt+T 新建会话"
+  "arrowHint": "Ctrl+Alt+←/→ 切换页签，Ctrl+Alt+1~9 跳转，Ctrl+Alt+T 新建会话",
+  "diagnose": "检查兼容性",
+  "diagnoseCopy": "复制诊断结果",
+  "diagnoseCopied": "已复制",
+  "diagTitle": "Agent Session Tabs 兼容性诊断",
+  "diagPanel": "页面里的智能体面板",
+  "diagHeader": "面板顶栏（.block__icons）",
+  "diagTitleEl": "面板标题（.agent-chat__title）",
+  "diagMenuBtn": "会话管理按钮",
+  "diagNewBtn": "新建会话按钮",
+  "diagPopup": "当前打开的会话浮层",
+  "diagInstance": "面板实例",
+  "diagActive": "当前会话判定",
+  "diagUnsaved": "未保存新会话",
+  "diagSessions": "lsSessions 接口",
+  "diagYes": "找到",
+  "diagNo": "未找到",
+  "diagNone": "无"
 }

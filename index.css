@@ -317,6 +317,29 @@
     opacity: .72;
 }
 
+/* 兼容性诊断 */
+.agent-tabs-settings__actions {
+    display: flex;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--b3-border-color);
+}
+
+.agent-tabs-settings__diag {
+    margin: 0;
+    padding: 8px 10px;
+    max-height: 220px;
+    overflow: auto;
+    border-radius: var(--b3-border-radius);
+    background: var(--b3-theme-surface);
+    font-family: var(--b3-font-family-code, monospace);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--b3-theme-on-surface);
+}
+
 /* 移动端与窄屏进一步压缩 */
 @media (max-width: 520px) {
     .agent-tabs {
