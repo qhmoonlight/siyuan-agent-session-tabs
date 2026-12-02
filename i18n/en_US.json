@@ -44,5 +44,8 @@
   "diagSessions": "lsSessions API",
   "diagYes": "found",
   "diagNo": "not found",
-  "diagNone": "none"
+  "diagNone": "none",
+  "diagPopupClosed": "not open (normal)",
+  "diagPartial": "partial",
+  "diagNoTotal": "no total in response"
 }

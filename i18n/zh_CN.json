@@ -44,5 +44,8 @@
   "diagSessions": "lsSessions 接口",
   "diagYes": "找到",
   "diagNo": "未找到",
-  "diagNone": "无"
+  "diagNone": "无",
+  "diagPopupClosed": "未打开（正常）",
+  "diagPartial": "部分结果",
+  "diagNoTotal": "接口未给 total"
 }

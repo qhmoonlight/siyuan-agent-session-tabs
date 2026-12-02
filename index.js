@@ -23,7 +23,7 @@ const MENU_BTN_SELECTOR = '.block__icon[data-type="session-menu"]';
 const ITEM_SELECTOR = ".b3-list-item";
 
 // 与 plugin.json 的 version 保持一致，诊断信息里用。
-const PLUGIN_VERSION = "0.2.1";
+const PLUGIN_VERSION = "0.2.2";
 
 const COMPACT_WIDTH = 360;
 const MAX_RETRY = 20;
@@ -34,6 +34,11 @@ const SESSIONS_PAGE_SIZE = 100;
 const SESSIONS_MAX_PAGES = 50;
 // 单页拉取失败时的重试次数，避免一轮刷新耗时失控。
 const SESSIONS_PAGE_RETRY = 2;
+// 连续刷新失败时的退避阶梯（秒）。取 max(pollInterval, 阶梯值)，
+// 这样把刷新间隔调到 60 秒时不会被"退避"成更快的 15 秒。
+const POLL_BACKOFF_STEPS = [15, 30, 60];
+// 程序化切换的兜底超时：原生 switchSession 不 resolve 时不能永久锁死切换。
+const SWITCH_TIMEOUT = 8000;
 
 const DEFAULT_SETTINGS = {
     pollInterval: 15,
@@ -88,6 +93,9 @@ const FALLBACK_LABELS = {
     diagYes: "找到",
     diagNo: "未找到",
     diagNone: "无",
+    diagPopupClosed: "未打开（正常）",
+    diagPartial: "部分结果",
+    diagNoTotal: "接口未给 total",
 };
 
 function sleep(ms) {
@@ -163,8 +171,15 @@ class AgentTabBar {
         this.unread = new Set();
         this.refreshing = false;
         this.switching = false;
+        // 切换的代际号：超时兜底后旧的那次 await 落地时要能认出自己已经过期。
+        this.switchToken = 0;
+        // 用户在会话浮层里点了、但原生面板还没确认生效的会话 id。
+        // 与 lastKnownSessionId（已确认值）分开存，避免"请求"被当成"事实"。
+        this.pendingSwitchId = "";
         this.destroyed = false;
         this.timer = 0;
+        // 连续刷新失败的次数，用于轮询退避；成功一次即清零。
+        this.failStreak = 0;
         this.instance = null;
         this.renderedKey = "";
         this.lastScrolledActive = "";
@@ -175,7 +190,7 @@ class AgentTabBar {
         // 上一次已经 warn 过的原因，避免 20 次重试刷屏。
         this.warned = new Set();
         // 最近一轮 lsSessions 的结果，给「检查兼容性」用。
-        this.lastFetch = {code: null, total: 0, pages: 0, complete: false, at: 0};
+        this.lastFetch = {code: null, total: 0, pages: 0, complete: false, hasTotal: false, status: "", at: 0};
 
         this.onClick = this.onClick.bind(this);
         this.onContextMenu = this.onContextMenu.bind(this);
@@ -300,7 +315,7 @@ class AgentTabBar {
 
     startPolling() {
         this.stopPolling();
-        const seconds = clamp(Number(this.plugin.settings.pollInterval) || 15, 5, 60);
+        const seconds = this.pollSeconds();
         this.timer = window.setInterval(() => {
             if (this.destroyed || document.visibilityState !== "visible") {
                 return;
@@ -310,6 +325,31 @@ class AgentTabBar {
             }
             void this.refresh();
         }, seconds * 1000);
+    }
+
+    /**
+     * 当前轮询间隔（秒）。基础值是用户设置；连续失败时按 15/30/60 阶梯退避，
+     * 但不会低于用户设定的间隔——间隔设成 60 秒时，"退避"成 15 秒反而是加速。
+     */
+    pollSeconds() {
+        const base = clamp(Number(this.plugin.settings.pollInterval) || 15, 5, 60);
+        if (!this.failStreak) {
+            return base;
+        }
+        const step = POLL_BACKOFF_STEPS[Math.min(this.failStreak, POLL_BACKOFF_STEPS.length) - 1];
+        return Math.max(base, step);
+    }
+
+    /**
+     * 记录一轮刷新的成败，必要时按新的间隔重排定时器。
+     * 只有间隔真的变化了才重建定时器，避免每轮都重置计时导致永远不触发。
+     */
+    noteFetchResult(ok) {
+        const before = this.pollSeconds();
+        this.failStreak = ok ? 0 : this.failStreak + 1;
+        if (this.pollSeconds() !== before && this.timer) {
+            this.startPolling();
+        }
     }
 
     stopPolling() {
@@ -329,24 +369,43 @@ class AgentTabBar {
             if (this.destroyed) {
                 return;
             }
+            // 三种结局分开记：完整、部分、接口失败。
+            // 只有「完整」可以参与过期页签清理，另外两种都只能增量合并。
+            // 注意「接口失败」要按拿到多少数据来分：code 报错但第一页已经成功时，
+            // 这是一份可用的部分结果，不该整轮丢弃。
+            let status = "complete";
+            if (!result.complete) {
+                status = (result.sessions.length === 0 && result.code !== 0) ? "error" : "partial";
+            }
             this.lastFetch = {
                 code: result.code,
                 total: result.total,
                 pages: result.pages,
                 complete: result.complete,
+                status,
+                hasTotal: !!result.hasTotal,
                 at: Date.now(),
             };
+            this.noteFetchResult(status === "complete");
             if (result.code !== 0) {
                 this.warnOnce("lsSessions-code-" + result.code,
-                    "lsSessions 返回异常，code =", result.code, "msg =", result.msg || "");
-                return;
+                    "lsSessions 返回异常，code =", result.code, "msg =", result.msg || "",
+                    "；已拿到的", result.sessions.length, "条仍会合并进页签栏");
+            } else {
+                this.clearWarn("lsSessions-code-" + result.code);
             }
-            if (!result.complete) {
+            if (status === "partial") {
                 this.warnOnce("lsSessions-partial-" + result.pages,
                     "会话列表只拉到", result.sessions.length, "/", result.total,
                     "条（", result.pages, "页），页签可能不完整");
+            } else if (status === "complete") {
+                this.clearWarn("lsSessions-partial-" + result.pages);
             }
-            this.applySessions(result.sessions, result.total, result.complete);
+            // 接口整轮失败且一条都没拿到时没什么可合并的，保持现有页签不动。
+            if (status === "error" && result.sessions.length === 0) {
+                return;
+            }
+            this.applySessions(result.sessions, result.total, status === "complete");
             this.plugin.markInitialized();
             const changed = this.resolveActive();
             this.render(changed);
@@ -359,38 +418,69 @@ class AgentTabBar {
      * 分页拉取全部会话。
      * lsSessions 是标准分页接口，只拉第一页会让第 101 个之后的会话从页签栏里静默消失，
      * 所以这里循环翻页直到凑满 total。单页失败会重试，仍失败则带着已拿到的部分返回。
+     *
+     * 返回值里的三个标记决定调用方能不能清理页签：
+     * - hasTotal：接口到底有没有给出 total，没给就不能拿数量去比
+     * - endedNaturally：是"翻到底了"正常结束，而不是撞上页数上限
+     * - stoppedEarly：因为失败或销毁中断，拿到的只是一部分
      */
     async fetchAllSessions() {
         const collected = new Map();
         let total = 0;
+        let hasTotal = false;
         let pages = 0;
         let code = 0;
         let msg = "";
+        let endedNaturally = false;
+        let stoppedEarly = false;
         for (let page = 1; page <= SESSIONS_MAX_PAGES; page++) {
+            if (this.destroyed) {
+                stoppedEarly = true;
+                break;
+            }
             let response = null;
             for (let attempt = 0; attempt <= SESSIONS_PAGE_RETRY; attempt++) {
+                if (this.destroyed) {
+                    stoppedEarly = true;
+                    break;
+                }
                 response = await post(API + "/lsSessions", {
                     page,
                     pageSize: SESSIONS_PAGE_SIZE,
                     keyword: "",
                 });
+                // 请求在飞的时候面板可能已经被销毁，这时不必再重试，直接收摊。
+                if (this.destroyed) {
+                    stoppedEarly = true;
+                    break;
+                }
                 if (response && response.code === 0 && response.data) {
                     break;
                 }
                 if (attempt < SESSIONS_PAGE_RETRY) {
                     await sleep(120 * (attempt + 1));
+                    if (this.destroyed) {
+                        stoppedEarly = true;
+                        break;
+                    }
                 }
+            }
+            if (stoppedEarly) {
+                break;
             }
             if (!response || response.code !== 0 || !response.data) {
                 code = response && typeof response.code === "number" ? response.code : -1;
                 msg = (response && response.msg) || "";
+                stoppedEarly = true;
                 break;
             }
             pages = page;
             const list = Array.isArray(response.data.sessions) ? response.data.sessions : [];
+            // total 是 0 也要认，那代表"会话被删光了"，是有效信息，不是"没给"。
             const reported = Number(response.data.total);
-            if (Number.isFinite(reported) && reported > 0) {
+            if (Number.isFinite(reported) && reported >= 0) {
                 total = reported;
+                hasTotal = true;
             }
             let added = 0;
             for (const session of list) {
@@ -401,14 +491,26 @@ class AgentTabBar {
                 }
             }
             // total 未知、本页为空、或本页没有带来新条目，都说明已经到底。
-            if (!list.length || !added || (total > 0 && collected.size >= total)) {
+            if (!list.length || !added || (hasTotal && collected.size >= total)) {
+                endedNaturally = true;
                 break;
             }
         }
         const sessions = Array.from(collected.values());
-        // 接口没给 total 时，翻页循环只有「到底了」才会提前 break，所以拿到内容就算完整。
-        const complete = total > 0 ? sessions.length >= total : pages > 0;
-        return {sessions, total: total || sessions.length, pages, complete, code, msg};
+        // 有 total 就按数量比；没有 total 时必须确认是自然到底，
+        // 撞上页数上限或中途失败都只能算部分结果。
+        const complete = hasTotal ? sessions.length >= total : endedNaturally;
+        return {
+            sessions,
+            total: hasTotal ? total : sessions.length,
+            pages,
+            complete,
+            hasTotal,
+            endedNaturally,
+            stoppedEarly,
+            code,
+            msg,
+        };
     }
 
     applySessions(list, total, complete) {
@@ -430,6 +532,16 @@ class AgentTabBar {
             pinnedAt: Number(session.pinnedAt) || 0,
             agentRunning: !!session.agentRunning,
         })).filter((session) => session.id);
+        // 部分结果只能增量合并：本地已有、这一轮没拿到的会话必须留着，
+        // 否则第二页拉失败会让第 101 个之后的页签整体消失，正是这次要修的毛病。
+        if (!complete) {
+            const seen = new Set(this.sessions.map((session) => session.id));
+            for (const previousSession of previous.values()) {
+                if (!seen.has(previousSession.id)) {
+                    this.sessions.push(previousSession);
+                }
+            }
+        }
         for (const session of this.sessions) {
             if (session.agentRunning) {
                 this.unread.delete(session.id);
@@ -535,9 +647,10 @@ class AgentTabBar {
      * 当前会话推断，按可靠性从高到低：
      * 1. 面板实例的 sessionId，但必须真实存在于会话列表里——
      *    面板刚初始化时原生会给一个还没保存的临时 sessionId，直接采信会让所有页签都不高亮；
-     * 2. 插件自己记下的最近一次确认值（切换页签、原生浮层点选、新建会话时写入）；
-     * 3. 已打开的原生浮层里的勾选项；
-     * 4. 标题全等匹配，只在前面全部失效时兜底。
+     * 2. 已打开的原生浮层里的勾选项（用户刚刚的选择，比历史值新鲜）；
+     * 3. 插件自己记下的最近一次确认值（切换页签、原生浮层点选、新建会话时写入）；
+     * 4. 用户在浮层里点过、原生还没确认生效的请求值；
+     * 5. 标题全等匹配，只在前面全部失效时兜底。
      */
     resolveActive() {
         const next = this.detectActiveId();
@@ -545,6 +658,10 @@ class AgentTabBar {
             return false;
         }
         this.lastKnownSessionId = next;
+        // 请求值一旦被采纳就升级成事实，不留在 pending 里继续影响后面的判断。
+        if (this.pendingSwitchId === next) {
+            this.pendingSwitchId = "";
+        }
         if (next === this.activeId) {
             return false;
         }
@@ -560,6 +677,8 @@ class AgentTabBar {
         const instance = this.findInstance();
         const instanceId = instance && typeof instance.sessionId === "string" ? instance.sessionId : "";
         if (instanceId && known.has(instanceId)) {
+            this.clearWarn("instance-unsaved");
+            this.lastKnownSessionId = instanceId;
             return instanceId;
         }
         if (instanceId) {
@@ -568,12 +687,20 @@ class AgentTabBar {
         } else {
             this.clearWarn("instance-unsaved");
         }
+        // 浮层里的勾选是眼下最直接的证据，必须排在「上次确认值」之前，
+        // 否则用户刚选的新会话会被旧值盖住，表现为"点了没反应"。
+        const popupId = this.readPopupActiveId();
+        if (popupId && known.has(popupId)) {
+            this.lastKnownSessionId = popupId;
+            return popupId;
+        }
         if (this.lastKnownSessionId && known.has(this.lastKnownSessionId)) {
             return this.lastKnownSessionId;
         }
-        const popupId = this.readPopupActiveId();
-        if (popupId && known.has(popupId)) {
-            return popupId;
+        // 用户在浮层里点过、但原生还没读出新 id 的这段时间，以这次请求为准。
+        // 它只是「请求」，所以放在已确认值之后、标题兜底之前。
+        if (this.pendingSwitchId && known.has(this.pendingSwitchId)) {
+            return this.pendingSwitchId;
         }
         const titleEl = this.panel.querySelector(TITLE_SELECTOR);
         const title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : "";
@@ -891,20 +1018,40 @@ class AgentTabBar {
             return;
         }
         this.switching = true;
+        const token = ++this.switchToken;
         try {
             const instance = this.findInstance();
             if (instance && typeof instance.switchSession === "function") {
                 try {
-                    await instance.switchSession(id);
-                    if (instance.sessionId === id) {
-                        this.setActive(id);
+                    // 原生的 switchSession 是异步的，某些状态下既不 resolve 也不 reject。
+                    // 不给兜底的话 switching 会永远卡住，之后再点页签都没反应。
+                    const settled = await Promise.race([
+                        Promise.resolve().then(() => instance.switchSession(id)).then(() => true),
+                        sleep(SWITCH_TIMEOUT).then(() => false),
+                    ]);
+                    if (token !== this.switchToken) {
                         return;
+                    }
+                    if (settled) {
+                        if (instance.sessionId === id) {
+                            this.setActive(id);
+                            return;
+                        }
+                    } else {
+                        this.warnOnce("switch-timeout",
+                            "原生 switchSession 超过 " + SWITCH_TIMEOUT + "ms 没有返回，改用点击兜底");
                     }
                 } catch (error) {
                     console.warn("[agent-tabs] instance switch failed, falling back:", error);
                 }
             }
+            if (token !== this.switchToken) {
+                return;
+            }
             const ok = await this.switchByClick(id);
+            if (token !== this.switchToken) {
+                return;
+            }
             if (ok) {
                 this.setActive(id);
                 return;
@@ -912,10 +1059,19 @@ class AgentTabBar {
             showMessage(this.L.switchFailed, 5000, "error");
             this.openManager(id);
         } finally {
-            this.switching = false;
+            // 只有最后一次切换才有资格解锁，避免过期的旧调用提前把锁放掉。
+            if (token === this.switchToken) {
+                this.switching = false;
+            }
         }
     }
 
+    /**
+     * 通过原生会话浮层点击切换。
+     * 浮层如果是本方法点开的，用完要还原到打开前的样子：
+     * 用户本来没开就再点一次菜单按钮关掉，本来开着就只把 visibility 还原。
+     * 之前只清 visibility，会留下一层永远可见的残留浮层。
+     */
     async switchByClick(id) {
         const button = this.panel.querySelector(MENU_BTN_SELECTOR);
         if (!button) {
@@ -940,8 +1096,16 @@ class AgentTabBar {
             item.click();
             return true;
         } finally {
-            if (created && popup && popup.isConnected) {
-                popup.style.visibility = "";
+            if (popup && popup.isConnected) {
+                if (created) {
+                    // 再点一次同一个按钮把浮层收起来；点不掉就退回只还原可见性。
+                    button.click();
+                    if (popup.isConnected && popup.style.visibility === "hidden") {
+                        popup.style.visibility = "";
+                    }
+                } else if (popup.style.visibility === "hidden") {
+                    popup.style.visibility = "";
+                }
             }
         }
     }
@@ -994,6 +1158,8 @@ class AgentTabBar {
     setActive(id) {
         this.activeId = id;
         this.lastKnownSessionId = id;
+        // 走完一条切换路径（实例切换或点击命中）就说明这次请求已经兑现。
+        this.pendingSwitchId = "";
         this.unread.delete(id);
         // 主动切到这个会话，就视为打开它的页签。
         this.plugin.openTab(id);
@@ -1014,6 +1180,7 @@ class AgentTabBar {
         this.activeId = "";
         // 新会话的 id 是原生临时生成的，刷新拿到真实列表前不能拿它判断高亮。
         this.lastKnownSessionId = "";
+        this.pendingSwitchId = "";
         this.unread.clear();
         window.setTimeout(() => {
             if (!this.destroyed) {
@@ -1066,8 +1233,10 @@ class AgentTabBar {
             return;
         }
         // 只补页签，不改 activeId：原生切换是异步的，抢跑会让下一轮轮询把旧会话又加回来。
-        // 但这是一次明确的用户点选，记下来当作「当前会话」的已知值，供实例读不到 id 时兜底。
-        this.lastKnownSessionId = id;
+        // 这是用户"请求"切到某会话，不等于原生已确认生效，
+        // 所以记在 pendingSwitchId 里，让 detectActiveId 优先参考它，但确认前不覆盖
+        // lastKnownSessionId（那是已确认的事实）。
+        this.pendingSwitchId = id;
         this.plugin.openTab(id);
         this.unread.delete(id);
         this.render(true);
@@ -1768,6 +1937,9 @@ module.exports = class AgentSessionTabs extends Plugin {
 
         add(L.diagPanel, panel ? "OK" : L.diagNo, !!panel);
         if (!panel) {
+            // 面板都没开的时候选择器当然是全灭的，那不是故障，别让一串 [fail] 误导判断。
+            // 但这一轮的接口结果仍然有价值，必须留下来。
+            this.addLastFetchLine(add, L);
             return {lines, text: this.formatDiagnostics(lines)};
         }
 
@@ -1779,7 +1951,8 @@ module.exports = class AgentSessionTabs extends Plugin {
         const newBtn = hit(NEW_BTN_SELECTOR, panel);
         add(L.diagNewBtn, newBtn ? "OK" : L.diagNo, !!newBtn);
         const popup = document.querySelector(POPUP_SELECTOR);
-        add(L.diagPopup, popup ? "OK" : L.diagNone, !!popup);
+        // 浮层本来就只在菜单展开时存在，没打开是常态，不能和"选择器失效"混为一谈。
+        add(L.diagPopup, popup ? "OK" : L.diagPopupClosed, !!popup);
 
         const bar = this.tabBar;
         const instance = bar ? bar.findInstance() : null;
@@ -1792,16 +1965,30 @@ module.exports = class AgentSessionTabs extends Plugin {
         const activeId = bar ? (bar.activeId || L.diagNone) : L.diagNone;
         add(L.diagActive, activeId, !!activeId && activeId !== L.diagNone);
 
-        const last = bar && bar.lastFetch ? bar.lastFetch : null;
-        if (last && last.at) {
-            const value = bar.sessions.length + " / " + last.total +
-                (last.complete ? "" : " (" + last.pages + "p)") + " · code " + last.code;
-            add(L.diagSessions, value, last.code === 0 && last.complete);
-        } else {
-            add(L.diagSessions, L.diagNone, false);
-        }
+        this.addLastFetchLine(add, L);
 
         return {lines, text: this.formatDiagnostics(lines)};
+    }
+
+    /**
+     * 「检查兼容性」里唯一一条接口维度的信息，两个入口（面板在/不在）都要有。
+     */
+    addLastFetchLine(add, L) {
+        const bar = this.tabBar;
+        const last = bar && bar.lastFetch ? bar.lastFetch : null;
+        if (!last || !last.at) {
+            add(L.diagSessions, L.diagNone, false);
+            return;
+        }
+        const parts = [bar.sessions.length + " / " + last.total];
+        if (!last.complete) {
+            parts.push(L.diagPartial + " " + last.pages + "p");
+        }
+        if (!last.hasTotal) {
+            parts.push(L.diagNoTotal);
+        }
+        parts.push("code " + last.code);
+        add(L.diagSessions, parts.join(" · "), last.code === 0 && last.complete);
     }
 
     formatDiagnostics(lines) {
