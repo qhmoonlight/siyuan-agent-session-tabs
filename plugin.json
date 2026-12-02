@@ -1,0 +1,37 @@
+{
+  "name": "siyuan-agent-session-tabs",
+  "author": "HeathQ",
+  "url": "https://github.com/qhmoonlight/siyuan-agent-session-tabs",
+  "version": "0.2.0",
+  "minAppVersion": "3.8.12",
+  "backends": [
+    "all"
+  ],
+  "frontends": [
+    "desktop",
+    "desktop-window",
+    "browser-desktop",
+    "mobile",
+    "browser-mobile"
+  ],
+  "displayName": {
+    "default": "Agent Session Tabs",
+    "zh-CN": "智能体会话标签页"
+  },
+  "description": {
+    "default": "Adds browser-style tabs to the built-in AI agent panel for quick switching between sessions.",
+    "zh-CN": "为内置 AI 智能体面板添加会话页签栏，快速在多个会话之间切换。"
+  },
+  "readme": {
+    "default": "README.md"
+  },
+  "icon": "icon.png",
+  "keywords": [
+    "agent",
+    "ai",
+    "tabs",
+    "session",
+    "智能体",
+    "标签页"
+  ]
+}

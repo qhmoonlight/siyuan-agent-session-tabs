@@ -1,0 +1,342 @@
+/* 智能体会话标签页 —— 主题自适应样式 */
+
+.agent-tabs {
+    display: flex;
+    align-items: stretch;
+    flex-shrink: 0;
+    height: 30px;
+    box-sizing: border-box;
+    padding: 0 4px;
+    gap: 2px;
+    background: var(--b3-theme-surface);
+    border-bottom: 1px solid var(--b3-border-color);
+    user-select: none;
+    -webkit-user-select: none;
+    overflow: hidden;
+}
+
+/* 紧凑模式：面板过窄时折叠为下拉入口 */
+.agent-tabs__toggle {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    border-radius: var(--b3-border-radius-small, 3px);
+    cursor: pointer;
+    color: var(--b3-theme-on-surface);
+    font-size: 12px;
+}
+
+.agent-tabs__toggle:hover {
+    background: var(--b3-theme-surface-lighter);
+}
+
+.agent-tabs__toggle-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.agent-tabs__toggle-icon {
+    width: 10px;
+    height: 10px;
+    flex-shrink: 0;
+    fill: currentColor;
+    opacity: .65;
+}
+
+.agent-tabs--compact .agent-tabs__toggle {
+    display: flex;
+}
+
+.agent-tabs--compact .agent-tabs__scroll {
+    display: none;
+}
+
+/* 标签滚动区 */
+.agent-tabs__scroll {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    gap: 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    scroll-behavior: smooth;
+    padding: 3px 0;
+    mask-image: linear-gradient(to right, transparent 0, #000 6px, #000 calc(100% - 6px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 6px, #000 calc(100% - 6px), transparent 100%);
+}
+
+.agent-tabs__scroll::-webkit-scrollbar {
+    display: none;
+}
+
+/* 滚到两端时取消对应一侧的淡出，避免边缘标签看起来被切断 */
+.agent-tabs__scroll--left {
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 6px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 6px), transparent 100%);
+}
+
+.agent-tabs__scroll--right {
+    mask-image: linear-gradient(to right, transparent 0, #000 6px, #000 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 6px, #000 100%);
+}
+
+.agent-tabs__scroll--left.agent-tabs__scroll--right {
+    mask-image: none;
+    -webkit-mask-image: none;
+}
+
+.agent-tabs__empty {
+    padding: 0 8px;
+    font-size: 12px;
+    color: var(--b3-theme-on-surface);
+    opacity: .6;
+    white-space: nowrap;
+}
+
+/* 单个标签 */
+.agent-tabs__item {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+    min-width: 0;
+    height: 24px;
+    padding: 0 6px 0 7px;
+    border-radius: var(--b3-border-radius-small, 3px);
+    border: 1px solid transparent;
+    color: var(--b3-theme-on-surface);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color .12s ease, border-color .12s ease, color .12s ease;
+}
+
+.agent-tabs__item:hover {
+    background: var(--b3-theme-surface-lighter);
+}
+
+.agent-tabs__item--active {
+    background: var(--b3-theme-background);
+    border-color: var(--b3-border-color);
+    color: var(--b3-theme-on-background);
+    font-weight: 500;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .04);
+}
+
+.agent-tabs__item--active:hover {
+    background: var(--b3-theme-background);
+}
+
+/* 固定页签：左侧主色竖条 + 淡底色 + 实心图钉，与普通页签一眼可分 */
+.agent-tabs__item--pinned {
+    background: var(--b3-theme-primary-lightest, rgba(53, 120, 229, .1));
+    box-shadow: inset 2px 0 0 var(--b3-theme-primary);
+}
+
+.agent-tabs__item--pinned:hover {
+    background: var(--b3-theme-primary-light, rgba(53, 120, 229, .16));
+}
+
+/* 固定且为当前页签时保留选中态的白底与边框，同时保住左侧竖条 */
+.agent-tabs__item--pinned.agent-tabs__item--active {
+    background: var(--b3-theme-background);
+    border-color: var(--b3-theme-primary);
+    box-shadow: inset 2px 0 0 var(--b3-theme-primary), 0 1px 2px rgba(0, 0, 0, .04);
+}
+
+.agent-tabs__item--pinned .agent-tabs__label {
+    color: var(--b3-theme-on-background);
+    font-weight: 500;
+}
+
+.agent-tabs__item--pinned .agent-tabs__pin {
+    opacity: 1;
+    fill: var(--b3-theme-primary);
+}
+
+.agent-tabs__item--dragging {
+    opacity: .45;
+}
+
+.agent-tabs__item--drop {
+    border-color: var(--b3-theme-primary);
+    border-style: dashed;
+}
+
+.agent-tabs__label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.agent-tabs__pin {
+    width: 9px;
+    height: 9px;
+    flex-shrink: 0;
+    fill: currentColor;
+    opacity: .5;
+}
+
+/* 状态点 */
+.agent-tabs__dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--b3-theme-on-surface);
+    opacity: .28;
+}
+
+.agent-tabs__dot--running {
+    background: var(--b3-theme-primary);
+    opacity: 1;
+    animation: agent-tabs-pulse 1.2s ease-in-out infinite;
+}
+
+.agent-tabs__dot--done {
+    background: var(--b3-theme-success, #4caf50);
+    opacity: 1;
+}
+
+@keyframes agent-tabs-pulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(.62); opacity: .45; }
+}
+
+/* 关闭按钮 */
+.agent-tabs__close {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    border-radius: 2px;
+    opacity: .55;
+}
+
+.agent-tabs__close svg {
+    width: 8px;
+    height: 8px;
+    fill: currentColor;
+}
+
+.agent-tabs__item:hover .agent-tabs__close,
+.agent-tabs__item--active .agent-tabs__close {
+    display: flex;
+}
+
+.agent-tabs__close:hover {
+    background: var(--b3-theme-surface-lighter);
+    opacity: 1;
+}
+
+/* 右侧操作按钮 */
+.agent-tabs__actions {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    flex-shrink: 0;
+    padding-left: 2px;
+}
+
+.agent-tabs__btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--b3-border-radius-small, 3px);
+    cursor: pointer;
+    color: var(--b3-theme-on-surface);
+    opacity: .7;
+}
+
+.agent-tabs__btn svg {
+    width: 12px;
+    height: 12px;
+    fill: currentColor;
+}
+
+.agent-tabs__btn:hover {
+    background: var(--b3-theme-surface-lighter);
+    opacity: 1;
+}
+
+.agent-tabs__btn:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+}
+
+/* 在会话管理中定位时的短暂高亮 */
+.agent-tabs__flash {
+    animation: agent-tabs-flash 1.6s ease-out 1;
+}
+
+@keyframes agent-tabs-flash {
+    0%, 40% { background: var(--b3-theme-primary-lightest, rgba(53, 120, 229, .12)); }
+    100% { background: transparent; }
+}
+
+/* 设置面板 */
+.agent-tabs-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.agent-tabs-settings__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.agent-tabs-settings__label {
+    font-size: 13px;
+    color: var(--b3-theme-on-background);
+}
+
+.agent-tabs-settings__hint {
+    margin-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--b3-border-color);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--b3-theme-on-surface);
+    opacity: .72;
+}
+
+/* 移动端与窄屏进一步压缩 */
+@media (max-width: 520px) {
+    .agent-tabs {
+        height: 28px;
+    }
+
+    .agent-tabs__item {
+        height: 22px;
+        font-size: 11px;
+    }
+}
+
+/* 尊重系统的减少动效设置 */
+@media (prefers-reduced-motion: reduce) {
+    .agent-tabs__scroll {
+        scroll-behavior: auto;
+    }
+
+    .agent-tabs__dot--running,
+    .agent-tabs__flash {
+        animation: none;
+    }
+}
