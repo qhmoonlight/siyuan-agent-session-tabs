@@ -53,6 +53,8 @@ export default class AgentSessionTabs extends Plugin {
         this.saveChain = Promise.resolve();
         this.pinLocks = new Map();
         this.pickerOpen = false;
+        this.managerPromise = null;
+        this.lastManagerResult = null;
 
         this.settings = Object.assign({}, DEFAULT_SETTINGS);
         this.state = {pins: [], openTabs: [], initialized: false};
@@ -466,14 +468,25 @@ export default class AgentSessionTabs extends Plugin {
 
     /* ---------- 刷新 ---------- */
 
+    /**
+     * 立刻同步一轮，返回本轮结果 {status, code, total, complete, at}。
+     *
+     * 返回值给查找器的「重新加载」用：那边要等这一轮真跑完才重绘，
+     * 0.3.1 用固定 400ms 定时器猜结束时间，慢请求时会显示旧数据。
+     * 拿不到标签栏时返回 aborted/error，不把「什么都没做」当成成功。
+     */
     async refreshNow() {
         if (this.destroyed || !this.tabBar) {
-            return;
+            return {status: "aborted", code: 0, total: 0, complete: false, at: Date.now()};
         }
-        await this.tabBar.refresh();
+        const result = await this.tabBar.refresh();
         if (!this.destroyed) {
             this.tabBar.schedule();
         }
+        if (result && result.status) {
+            return result;
+        }
+        return {status: "error", code: 0, total: 0, complete: false, at: Date.now()};
     }
 
     /**
@@ -838,16 +851,47 @@ export default class AgentSessionTabs extends Plugin {
      *
      * options.source 由入口声明（查找器传 "picker"），适配层据此决定浮层定位：
      * 从查找器进入时浮层居中，其他入口保留原生锚点、仅在异常时兜底。
+     *
+     * 返回 Promise<{ok, fail, located}>，不再把结果丢掉：
+     * 0.3.1 的查找器是先销毁自己再 fire-and-forget，原生浮层没打开时用户
+     * 只看到查找器消失、没有任何反馈。
+     *
+     * 并发入口（页签菜单、更多菜单、切换失败提示）共用同一个 managerPromise，
+     * 避免等待期间重复点原生按钮。
      */
     openManager(id, options) {
+        if (this.managerPromise) {
+            return this.managerPromise;
+        }
+        const source = (options && options.source) || "";
         if (!this.isAlive()) {
-            return;
+            return Promise.resolve({ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source});
         }
         if (!this.panelElement()) {
             showMessage(this.L.panelNotOpen, 4000, "error");
-            return;
+            return Promise.resolve({ok: false, fail: ADAPTER_FAIL.NO_PANEL, located: false, source});
         }
-        void this.adapter.revealInManager(id, options);
+        const promise = this.adapter.revealInManager(id, options || {})
+            .catch((error) => {
+                // 适配层内部已把已知异常转成结构化失败，这里兜住意外抛出的情况，
+                // 保证查找器那边的 await 永远能拿到结果而不是未处理拒绝。
+                this.warn("manager-open", "打开会话管理时抛错：" +
+                    String((error && error.message) || error).slice(0, 160));
+                return {ok: false, fail: ADAPTER_FAIL.NO_POPUP, located: false, source};
+            })
+            .then((result) => {
+                if (result && result.ok === false && result.fail !== ADAPTER_FAIL.ABORTED) {
+                    this.lastManagerResult = result;
+                }
+                return result;
+            })
+            .finally(() => {
+                if (this.managerPromise === promise) {
+                    this.managerPromise = null;
+                }
+            });
+        this.managerPromise = promise;
+        return promise;
     }
 
     async nativeAction(id, action) {
@@ -1025,6 +1069,30 @@ export default class AgentSessionTabs extends Plugin {
 
         add(L.diagPending, this.store.pendingSwitchId || L.diagNone,
             this.store.pendingSwitchId ? "warn" : "ok");
+
+        // 最近一次「打开会话管理」的结果。方案要求失败时能看出卡在哪一步
+        // （面板/按钮/布局/浮层/可见性），所以把阶段名和已等待时间一起带出来。
+        const manager = this.lastManagerResult;
+        if (manager) {
+            const parts = [manager.fail || L.diagNone];
+            if (manager.stage) {
+                parts.push("@" + manager.stage);
+            }
+            if (typeof manager.waited === "number") {
+                parts.push(manager.waited + "ms");
+            }
+            if (manager.rect) {
+                parts.push(manager.rect);
+            }
+            // 布局阶段额外带一整套逐项摘要：面板矩形、按钮矩形、按钮是否
+            // 属于这个面板。只看 rect 分不出这三件事，而它们的修法完全不同。
+            if (manager.layout) {
+                parts.push(manager.layout);
+            }
+            add(L.diagManager, parts.join(" · "), "warn");
+        } else {
+            add(L.diagManager, L.diagNone, "ok");
+        }
 
         this.addSyncLines(add, L);
 

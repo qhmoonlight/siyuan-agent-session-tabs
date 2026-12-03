@@ -207,7 +207,10 @@ function makeAdapter(overrides) {
 test("面板未就绪时不点击菜单按钮，明确返回 no-panel", async () => {
     const adapter = makeAdapter({getPanel: () => null});
     const result = await adapter.revealInManager("s1", {source: "picker"});
-    assert.equal(result, false, "面板不存在时 revealInManager 返回 false");
+    assert.equal(result.ok, false, "面板不存在时不能报告成功");
+    assert.equal(result.fail, "no-panel", "失败码要能让调用方区分卡在哪一步");
+    assert.equal(result.located, false);
+    assert.equal(result.source, "picker", "入口来源要原样带回");
 });
 
 test("从查找器进入时把入口来源透传给适配层", withEnv(async () => {
@@ -235,8 +238,11 @@ test("从查找器进入时把入口来源透传给适配层", withEnv(async () 
     });
 
     // 菜单按钮点击后浮层不会出现，用这个用例只验证「会先去点按钮」这条路径。
-    const ok = await adapter.revealInManager("s1", {source: "picker"});
-    assert.equal(ok, false, "浮层没出现时不能报告成功");
+    const result = await adapter.revealInManager("s1", {source: "picker"});
+    assert.equal(result.ok, false, "浮层没出现时不能报告成功");
+    assert.equal(result.fail, "no-popup", "要说明是浮层没出现，而不是布局或按钮的问题");
+    assert.equal(result.stage, "popup", "失败阶段要记录下来便于排查");
+    assert.equal(result.source, "picker");
     assert.equal(record.clicked, 1, "布局有效时才点击菜单按钮");
     assert.ok(warnings.includes("popup-timeout"), "浮层没出现要让诊断层看到超时");
 }));
@@ -263,8 +269,9 @@ test("面板布局未就绪时等满帧数后返回 no-layout，不点击零尺�
         warn: (key) => warnings.push(key),
     });
 
-    const handle = await adapter.revealInManager("s1", {source: "picker"});
-    assert.equal(handle, false, "零尺寸布局下不能报告成功");
+    const result = await adapter.revealInManager("s1", {source: "picker"});
+    assert.equal(result.ok, false, "零尺寸布局下不能报告成功");
+    assert.equal(result.fail, "no-layout", "要说明是布局没稳定，而不是浮层没出现");
     assert.equal(clicked.length, 0, "零尺寸按钮绝不能点");
     assert.ok(warnings.includes("popup-layout"), "要让诊断层看到布局等待失败");
 }));
@@ -335,4 +342,264 @@ test("移动端全屏浮层保持原生布局，不被桌面居中规则改写",
     assert.ok(popup);
     assert.equal(popup.style.left, undefined, "移动端浮层不改写 left");
     assert.equal(popup.style.top, undefined, "移动端浮层不改写 top");
+}));
+
+/* ---------- 0.3.2：适配层的布局等待与打开确认 ---------- */
+
+/** 造一个面板 + 菜单按钮；click 时由用例决定浮层怎么出现。 */
+function makePanelWithButton(doc, onMenuClick) {
+    const panel = doc.createElement("div");
+    panel.className = "sy__agentChat";
+    panel.setRect(100, 100, 320, 600);
+    panel.__connected = true;
+    const button = doc.createElement("span");
+    button.className = "block__icon";
+    button.setAttribute("data-type", "session-menu");
+    button.setRect(380, 110, 24, 24);
+    button.click = onMenuClick || (() => {});
+    panel.appendChild(button);
+    doc.body.appendChild(panel);
+    return {panel, button};
+}
+
+function makePopup(doc, className, rect) {
+    const popup = doc.createElement("div");
+    popup.className = className || "agent-session-popup";
+    popup.setRect.apply(popup, rect || [0, 0, 400, 300]);
+    popup.__connected = true;
+    doc.body.appendChild(popup);
+    return popup;
+}
+
+test("布局从零变有效后仍能打开，只是多等几帧", withEnv(async () => {
+    const doc = globalThis.document;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        makePopup(doc);
+    });
+    // 头几帧是展开动画的中间态：零尺寸，随后才有效。
+    panel.setRect(0, 0, 0, 0);
+    button.setRect(0, 0, 0, 0);
+    setTimeout(() => {
+        panel.setRect(100, 100, 320, 600);
+        button.setRect(380, 110, 24, 24);
+    }, 25);
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("s1", {source: "picker"});
+    assert.equal(result.ok, true, "布局最终有效时应成功");
+    assert.equal(result.located, false, "没有任何会话项，定位失败但打开成功");
+    assert.equal(result.stage, "item", "阶段要标成卡在定位");
+}));
+
+test("按钮持续零尺寸时不点击，等满上限返回 no-layout", withEnv(async () => {
+    const doc = globalThis.document;
+    let clicked = 0;
+    const {panel} = makePanelWithButton(doc, () => {
+        clicked += 1;
+    });
+    panel.setRect(0, 0, 0, 0);
+    panel.lastElementChild.setRect(0, 0, 0, 0);
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("s1", {});
+    assert.equal(result.fail, "no-layout");
+    assert.equal(result.stage, "layout", "失败阶段要能指出是布局问题");
+    assert.equal(clicked, 0, "零尺寸按钮一次都不能点");
+    assert.equal(result.rect, "0,0 0x0", "要带上矩形摘要，便于区分零尺寸和离屏");
+    // 只有 rect 一个矩形的话，面板为 0、按钮为 0、按钮不属于这个面板
+    // 三种情况在诊断行里长得一模一样，修法却完全不同，所以逐项都要带出来。
+    assert.match(result.layout, /panel:ok/, "要标明面板还在");
+    assert.match(result.layout, /btn:ok/, "要标明按钮还在");
+    assert.match(result.layout, /own:ok/, "要标明按钮确实属于这个面板");
+    assert.match(result.layout, /prect:0,0 0x0/, "要带面板矩形");
+    assert.match(result.layout, /brect:0,0 0x0/, "要带按钮矩形");
+    // 只知道「矩形是 0」不够，还得知道是哪一层把它压没的。
+    assert.match(result.layout, /chain:/, "要带上祖先生成链");
+    assert.match(result.layout, /chain:[^<]*< /, "祖先链至少要走出两层，否则定位不到压没它的那一层");
+}));
+
+test("按钮离屏但尺寸有效时仍按锚点打开，不误判为布局失败", withEnv(async () => {
+    const doc = globalThis.document;
+    globalThis.window.innerWidth = 1000;
+    globalThis.window.innerHeight = 800;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        makePopup(doc);
+    });
+    // 面板在视口右侧之外，但 rect 非零：这种情况应该继续走，交给定位钳制。
+    panel.setRect(1200, 100, 320, 600);
+    button.setRect(1400, 110, 24, 24);
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {});
+    assert.equal(result.ok, true, "离屏但非零的按钮不算布局失败");
+}));
+
+test("浮层延迟创建时能等到，不提前判失败", withEnv(async () => {
+    const doc = globalThis.document;
+    const {panel} = makePanelWithButton(doc, () => {
+        // 原生是先请求第一页再插浮层，这里故意晚 60ms。
+        setTimeout(() => {
+            makePopup(doc);
+        }, 60);
+    });
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(result.ok, true, "延迟创建也应该等到");
+}));
+
+test("浮层创建了但不可见时明确报 invisible，而不是报告成功", withEnv(async () => {
+    const doc = globalThis.document;
+    const {panel} = makePanelWithButton(doc, () => {
+        const popup = makePopup(doc);
+        popup.style.display = "none";
+    });
+    const warnings = [];
+
+    const adapter = makeAdapter({
+        getPanel: () => panel,
+        warn: (key) => warnings.push(key),
+    });
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(result.ok, false, "不可见的浮层不能算打开成功");
+    assert.equal(result.fail, "invisible");
+    assert.equal(result.stage, "visible");
+    assert.ok(warnings.includes("popup-invisible"), "要让诊断层看到不可见");
+}));
+
+test("没有活动会话时打开即成功，located 视为完成", withEnv(async () => {
+    const doc = globalThis.document;
+    const {panel} = makePanelWithButton(doc, () => {
+        makePopup(doc);
+    });
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(result.ok, true);
+    assert.equal(result.located, true, "没有目标就没有定位失败这回事");
+}));
+
+test("有目标但列表里没有时保留浮层，不报打开失败", withEnv(async () => {
+    const doc = globalThis.document;
+    const {panel} = makePanelWithButton(doc, () => {
+        makePopup(doc);
+    });
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("ghost", {source: "picker"});
+    assert.equal(result.ok, true, "浮层确实开了");
+    assert.equal(result.located, false, "但目标没定位到");
+}));
+
+test("管理入口不复用「先隐藏再定位」策略，浮层创建后立刻可见", withEnv(async () => {
+    const doc = globalThis.document;
+    let hiddenDuringCreate = null;
+    const {panel} = makePanelWithButton(doc, () => {
+        const popup = makePopup(doc);
+        // click 那一刻读一次：如果是内部操作，这里会被设成 hidden。
+        hiddenDuringCreate = popup.style.visibility;
+    });
+    const adapter = makeAdapter({getPanel: () => panel});
+    await adapter.revealInManager("", {source: "picker"});
+    assert.equal(hiddenDuringCreate, undefined, "管理入口不该把浮层先藏起来");
+}));
+
+test("矩形一直在变时不再死等，继续打开并由定位兜底", withEnv(async () => {
+    const doc = globalThis.document;
+    globalThis.window.innerWidth = 1000;
+    globalThis.window.innerHeight = 800;
+    let clicks = 0;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        clicks += 1;
+        makePopup(doc);
+    });
+    // 每帧都在动的按钮：尺寸始终有效，但 left 每次都不一样，
+    // sameRect 永远不成立。0.3.2 首版在这里 100% 报「布局未稳定」。
+    let shift = 0;
+    button.getBoundingClientRect = () => {
+        shift += 3;
+        return {left: 380 + shift, top: 110, width: 24, height: 24,
+            right: 404 + shift, bottom: 134};
+    };
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(result.ok, true, "矩形不稳定不该导致整次打开失败");
+    assert.equal(clicks, 1, "按钮量到过正尺寸，应该真的点下去");
+}));
+
+test("按钮从头到尾零尺寸时不因为「还在」就强行点击", withEnv(async () => {
+    const doc = globalThis.document;
+    let clicks = 0;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        clicks += 1;
+        makePopup(doc);
+    });
+    // 面板在，按钮也在，但从来没有正尺寸：面板其实没展开或没渲染好。
+    button.setRect(0, 0, 0, 0);
+    button.getBoundingClientRect = () => ({left: 0, top: 0, width: 0, height: 0,
+        right: 0, bottom: 0});
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(result.ok, false, "一次正尺寸都没量到，不能算可用");
+    assert.equal(result.fail, "no-layout");
+    assert.equal(clicks, 0, "零尺寸按钮一次都不能点");
+}));
+
+test("按钮被样式隐藏（思源 .file-tree 顶栏图标悬停才显示）时照样能打开", withEnv(async () => {
+    // 真实场景：.file-tree .block__icons 里的图标默认 display:none，
+    // 只有 .file-tree:hover 才 display:flex。用户从查找器点「打开会话管理」时
+    // 鼠标在查找器上，面板没有 :hover，按钮矩形必然是 0×0。
+    // 这不是「布局没就绪」，得继续点，位置由 settlePopup 重新居中。
+    const doc = globalThis.document;
+    let clicks = 0;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        clicks += 1;
+        makePopup(doc);
+    });
+    button.style.display = "none";
+    button.setRect(0, 0, 0, 0);
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    assert.equal(clicks, 1, "样式隐藏不等于不能点，仍然要发起一次点击");
+    assert.equal(result.ok, true, "样式隐藏不该被当成布局失败");
+    assert.equal(result.located, true, "没有目标会话时打开即算完成");
+}));
+
+test("被样式隐藏时浮层仍按查找器入口居中，不落到左上角", withEnv(async () => {
+    const doc = globalThis.document;
+    globalThis.innerWidth = 1000;
+    globalThis.innerHeight = 800;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        const popup = makePopup(doc);
+        popup.setRect(0, 0, 320, 400);
+    });
+    button.style.display = "none";
+    button.setRect(0, 0, 0, 0);
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {source: "picker"});
+    const popup = doc.querySelector(".agent-session-popup");
+    assert.equal(result.ok, true);
+    assert.equal(popup.style.left, "340px", "1000 宽、320 的浮层要居中到 340");
+    assert.equal(popup.style.top, "200px", "800 高、400 的浮层要居中到 200");
+}));
+
+test("样式不可见但仍是 display:none 的按钮不会被判成布局就绪后又当缺点", withEnv(async () => {
+    // 反向确认：isHiddenByStyle 只认 display/visibility，
+    // 不会把「正常显示但尺寸为 0」也算成可用 —— 那种情况仍然要判 no-layout。
+    const doc = globalThis.document;
+    let clicks = 0;
+    const {panel, button} = makePanelWithButton(doc, () => {
+        clicks += 1;
+    });
+    button.style.display = "flex";
+    button.setRect(0, 0, 0, 0);
+    button.getBoundingClientRect = () => ({left: 0, top: 0, width: 0, height: 0,
+        right: 0, bottom: 0});
+
+    const adapter = makeAdapter({getPanel: () => panel});
+    const result = await adapter.revealInManager("", {});
+    assert.equal(result.fail, "no-layout", "显示着但尺寸为 0，才算真的布局没就绪");
+    assert.equal(clicks, 0, "这种按钮一次都不能点");
 }));

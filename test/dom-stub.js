@@ -222,6 +222,29 @@ export class StubElement {
         node.ownerDocument = parent.ownerDocument;
     }
 
+    /**
+     * 只实现插件用到的 beforeend / afterend 两种位置。
+     *
+     * 查找器的状态区是一段段拼出来的（文字 + 分隔符 + 文字），
+     * 真实浏览器里 insertAdjacentHTML 会解析 HTML，这里复用同一个解析器。
+     */
+    insertAdjacentHTML(position, html) {
+        const nodes = parseHTML(String(html == null ? "" : html));
+        if (position === "beforeend") {
+            for (const node of nodes) {
+                this.appendChild(node);
+            }
+            return;
+        }
+        if (position === "afterend") {
+            for (const node of nodes) {
+                this.after(node);
+            }
+            return;
+        }
+        throw new Error("dom-stub: 未实现的 insertAdjacentHTML 位置 " + position);
+    }
+
     setAttribute(name, value) {
         this.attributes.set(String(name), String(value));
         if (name === "class") {
@@ -481,9 +504,16 @@ function parseHTML(html) {
                 : (attrMatch[3] !== undefined ? attrMatch[3] : (attrMatch[4] !== undefined ? attrMatch[4] : ""));
             element.setAttribute(name, value);
         }
-        stack[stack.length - 1].children.push(element);
+        // 注意：这里必须把 parentElement 接上，不能只 push 进 children。
+        // 事件冒泡、isConnected、closest 都靠这条父链；漏接的话
+        // 解析出来的子节点会变成孤岛，往容器上挂的监听永远收不到。
+        const parent = stack[stack.length - 1];
+        parent.children.push(element);
+        element.parentElement = parent.nodeType === 1 ? parent : null;
+        if (element.parentElement) {
+            element.ownerDocument = parent.ownerDocument || element.ownerDocument;
+        }
         if (!selfClosing && !VOID_TAGS.has(tagName)) {
-            element.parentElement = null;
             stack.push(element);
         }
     }
@@ -497,6 +527,10 @@ function pushText(parent, value) {
         return;
     }
     const node = new StubText(trimmed);
+    node.parentElement = parent.nodeType === 1 ? parent : null;
+    if (node.parentElement) {
+        node.ownerDocument = parent.ownerDocument || node.ownerDocument;
+    }
     parent.children.push(node);
 }
 

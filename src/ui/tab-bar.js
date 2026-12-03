@@ -40,6 +40,7 @@ export class TabBar {
 
         this.refreshing = false;
         this.pendingRefresh = false;
+        this.refreshPromise = null;
         this.timer = 0;
         this.failStreak = 0;
 
@@ -246,25 +247,61 @@ export class TabBar {
 
     /* ---------- 数据 ---------- */
 
+    /**
+     * 同步一轮会话列表，返回本轮结果 {status, code, total, complete, at}。
+     *
+     * 调度包装与实际那一轮分开，原因见 0.3.1 的问题：refresh() 在已有刷新时
+     * 只设 pendingRefresh 就返回，调用方以为刷新完了（查找器的「重新加载」
+     * 就是这样提前结束等待的）。现在并发调用共享同一个 refreshPromise，
+     * 并且要等补刷也跑完才 resolve。
+     */
     async refresh() {
         if (this.destroyed) {
-            return;
+            return {status: "aborted", code: 0, total: 0, complete: false, at: Date.now()};
         }
-        if (this.refreshing) {
-            // 切换成功后的「立刻同步一次」不能被丢掉，标记一下等这一轮结束再补。
+        if (this.refreshPromise) {
+            // 已有请求在跑：登记一次补刷，然后等那一个（含补刷）结束。
             this.pendingRefresh = true;
-            return;
+            return this.refreshPromise;
+        }
+        const promise = (async () => {
+            let result = null;
+            for (;;) {
+                this.pendingRefresh = false;
+                result = await this.runRefresh();
+                if (this.destroyed || !this.pendingRefresh) {
+                    break;
+                }
+            }
+            return result;
+        })();
+        this.refreshPromise = promise;
+        try {
+            return await promise;
+        } finally {
+            if (this.refreshPromise === promise) {
+                this.refreshPromise = null;
+            }
+        }
+    }
+
+    /** 真正跑一轮。只由 refresh() 调用，返回本轮结果。 */
+    async runRefresh() {
+        const at = Date.now();
+        if (this.destroyed) {
+            return {status: "aborted", code: 0, total: 0, complete: false, at};
         }
         this.refreshing = true;
         try {
             const result = await this.ctx.repository.fetchAll();
             if (this.destroyed) {
-                return;
+                return {status: "aborted", code: 0, total: 0, complete: false, at};
             }
             let status = "complete";
             if (!result.complete) {
                 status = (result.sessions.length === 0 && result.code !== 0) ? "error" : "partial";
             }
+            const stamp = Date.now();
             this.store.lastFetch = {
                 code: result.code,
                 total: result.total,
@@ -272,12 +309,12 @@ export class TabBar {
                 complete: result.complete,
                 hasTotal: !!result.hasTotal,
                 status,
-                at: Date.now(),
+                at: stamp,
             };
             this.failStreak = status === "complete" ? 0 : this.failStreak + 1;
             this.store.failStreak = this.failStreak;
             if (status === "complete") {
-                this.store.lastCompleteAt = Date.now();
+                this.store.lastCompleteAt = stamp;
             }
             this.reportWarnings(result, status);
 
@@ -292,12 +329,15 @@ export class TabBar {
                 this.render(false);
                 this.ctx.onSynced();
             }
+            return {
+                status,
+                code: result.code,
+                total: result.total,
+                complete: !!result.complete,
+                at: stamp,
+            };
         } finally {
             this.refreshing = false;
-            if (this.pendingRefresh && !this.destroyed) {
-                this.pendingRefresh = false;
-                void this.refresh();
-            }
         }
     }
 

@@ -2,7 +2,7 @@
   "name": "siyuan-agent-session-tabs",
   "author": "HeathQ",
   "url": "https://github.com/qhmoonlight/siyuan-agent-session-tabs",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "minAppVersion": "3.8.12",
   "backends": [
     "all"

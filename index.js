@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.3.1 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.3.2 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -64,7 +64,10 @@ var SETTINGS_LIMITS = {
 var PICKER_RENDER_LIMIT = 100;
 var PICKER_DEBOUNCE = 120;
 var POPUP_LAYOUT_MAX_FRAMES = 20;
+var POPUP_LAYOUT_MAX_MS = 600;
 var POPUP_VIEWPORT_MARGIN = 12;
+var MANAGER_OPEN_TIMEOUT = 4e3;
+var POPUP_WAIT_MS = 2e3;
 
 // src/api/request.js
 function createRequester(fetchPost2, timeoutOverride) {
@@ -295,6 +298,7 @@ function createSessionRepository(request, isAlive) {
 }
 
 // src/native/agent-panel-adapter.js
+var POPUP_MOBILE_CLASS = "agent-session-popup--mobile";
 var ADAPTER_FAIL = {
   NO_PANEL: "no-panel",
   NO_MENU_BTN: "no-menu-btn",
@@ -303,6 +307,7 @@ var ADAPTER_FAIL = {
   NO_RENAME: "no-rename",
   NO_DELETE: "no-delete",
   NO_LAYOUT: "no-layout",
+  INVISIBLE: "invisible",
   ABORTED: "aborted"
 };
 function readViewport() {
@@ -482,68 +487,278 @@ function createAgentPanelAdapter(options) {
   }
   async function openPopup(options2) {
     const source = options2 && options2.source || "";
+    const hideUntilSettled = !(options2 && options2.hideUntilSettled === false);
+    const timeout = options2 && options2.timeout > 0 ? options2.timeout : POPUP_WAIT_MS;
+    const started = Date.now();
+    const fail = (code, stage, layoutText) => ({
+      fail: code,
+      stage,
+      waited: Date.now() - started,
+      rect: describeRect(button),
+      layout: layoutText || "",
+      source
+    });
     const current = panel();
     if (!current) {
-      return { fail: ADAPTER_FAIL.NO_PANEL };
+      return fail(ADAPTER_FAIL.NO_PANEL, "panel");
     }
     const existing = document.querySelector(POPUP_SELECTOR);
     if (existing) {
-      const input2 = existing.querySelector(SEARCH_SELECTOR);
-      return { popup: existing, created: false, searchValue: input2 ? input2.value : "", button: null, fallback: "" };
+      const input = existing.querySelector(SEARCH_SELECTOR);
+      if (hideUntilSettled === false) {
+        existing.style.visibility = "";
+      }
+      return {
+        popup: existing,
+        created: false,
+        searchValue: input ? input.value : "",
+        button: null,
+        fallback: "",
+        source
+      };
     }
     const button = current.querySelector(MENU_BTN_SELECTOR);
     if (!button) {
       warn("menu-btn-miss", "面板里找不到会话管理按钮 " + MENU_BTN_SELECTOR + "，无法用点击的方式操作会话");
-      return { fail: ADAPTER_FAIL.NO_MENU_BTN };
+      return fail(ADAPTER_FAIL.NO_MENU_BTN, "button");
     }
     const ready = await waitForLayout(current, button);
-    if (!ready) {
-      return { fail: ADAPTER_FAIL.NO_LAYOUT };
+    if (ready === false) {
+      return fail(ADAPTER_FAIL.NO_LAYOUT, "layout", describeLayout(current, button));
     }
-    button.click();
-    const popup = await waitForPopup(2e3, true);
+    const stillOurs = alive() && panel() === current && button.isConnected && (typeof current.contains !== "function" || current.contains(button));
+    const measuredNow = stillOurs && isLayoutReady(current, button);
+    if (!stillOurs || !measuredNow && ready !== "forced") {
+      return fail(
+        alive() ? ADAPTER_FAIL.NO_LAYOUT : ADAPTER_FAIL.ABORTED,
+        "recheck",
+        describeLayout(current, button)
+      );
+    }
+    if (ready === "forced" && !measuredNow) {
+      warn("popup-layout-unsettled", "点击前这一帧按钮尺寸为 0（" + describeLayout(current, button) + "），仍继续，由定位兜底");
+    }
+    try {
+      button.click();
+    } catch (error) {
+      warn("popup-click", "调用原生会话菜单按钮时抛错：" + describeError(error));
+      return fail(ADAPTER_FAIL.NO_POPUP, "click");
+    }
+    const popup = await waitForPopup(timeout, hideUntilSettled);
     if (!popup) {
-      return { fail: ADAPTER_FAIL.NO_POPUP };
+      return fail(alive() ? ADAPTER_FAIL.NO_POPUP : ADAPTER_FAIL.ABORTED, "popup");
     }
-    const fallback = await settlePopup(popup, button, source);
-    const input = popup.querySelector(SEARCH_SELECTOR);
-    return { popup, created: true, searchValue: input ? input.value : "", button, fallback };
+    try {
+      const fallback = await settlePopup(popup, button, source);
+      const input = popup.querySelector(SEARCH_SELECTOR);
+      return { popup, created: true, searchValue: input ? input.value : "", button, fallback, source };
+    } catch (error) {
+      warn("popup-place", "浮层出现后定位失败：" + describeError(error));
+      return fail(ADAPTER_FAIL.NO_POPUP, "place");
+    }
+  }
+  function describeError(error) {
+    if (!error) {
+      return "unknown";
+    }
+    return String(error.message || error.name || error).slice(0, 160);
+  }
+  function describeRect(element) {
+    if (!element) {
+      return "no-element";
+    }
+    if (typeof element.getBoundingClientRect !== "function") {
+      return "no-rect";
+    }
+    let rect = null;
+    try {
+      rect = element.getBoundingClientRect();
+    } catch (error) {
+      return "rect-error";
+    }
+    if (!rect) {
+      return "no-rect";
+    }
+    const round = (value) => Math.round(Number(value) || 0);
+    return round(rect.left) + "," + round(rect.top) + " " + round(rect.width) + "x" + round(rect.height);
   }
   async function waitForLayout(panelNode, button) {
+    let previous = null;
+    let measurable = false;
     for (let frame = 0; frame < POPUP_LAYOUT_MAX_FRAMES; frame++) {
       if (!alive()) {
         return false;
       }
-      if (isLayoutReady(panelNode, button)) {
+      if (panelNode !== panel()) {
+        return false;
+      }
+      if (!isLayoutReady(panelNode, button)) {
+        previous = null;
+        await nextFrame(POPUP_LAYOUT_MAX_MS);
+        continue;
+      }
+      measurable = true;
+      const rect = readButtonRect(button);
+      if (rect && previous && sameRect(rect, previous)) {
         return true;
       }
-      await nextFrame();
+      previous = rect;
+      await nextFrame(POPUP_LAYOUT_MAX_MS);
     }
-    warn("popup-layout", "面板或会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES + " 帧内没有形成有效布局，已放弃打开原生浮层以免它落到屏幕角落");
+    if (measurable && alive() && panelNode === panel() && button && button.isConnected && typeof panelNode.contains === "function" && panelNode.contains(button)) {
+      warn("popup-layout-unsettled", "会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES + " 帧内没静止（" + describeLayout(panelNode, button) + "），继续打开，浮层出现后由定位兜底修正");
+      return "forced";
+    }
+    warn("popup-layout", "面板或会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES + " 帧（每帧上限 " + POPUP_LAYOUT_MAX_MS + "ms）内不可用（" + describeLayout(panelNode, button) + "），已放弃打开原生浮层以免它落到屏幕角落");
     return false;
   }
-  function nextFrame() {
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      return new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+  function describeLayout(panelNode, button) {
+    const parts = [];
+    parts.push("panel:" + (panelNode && panelNode.isConnected ? "ok" : "gone"));
+    parts.push("btn:" + (button && button.isConnected ? "ok" : "gone"));
+    if (panelNode && button && typeof panelNode.contains === "function") {
+      parts.push("own:" + (panelNode.contains(button) ? "ok" : "nested-elsewhere"));
     }
-    return sleep(16);
+    parts.push("prect:" + describeRect(panelNode));
+    parts.push("brect:" + describeRect(button));
+    parts.push("chain:" + describeChain(button, panelNode));
+    return parts.join(" ");
+  }
+  function describeChain(element, stopAt) {
+    if (!element) {
+      return "no-element";
+    }
+    const parts = [];
+    let node = element;
+    let depth = 0;
+    while (node && depth < 6) {
+      const raw = node.className ? String(node.className).trim() : "";
+      const tag = (raw ? raw.replace(/\s+/g, ".") : node.nodeName) || "?";
+      let display = "?";
+      let visibility = "?";
+      try {
+        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+          const style = window.getComputedStyle(node);
+          if (style) {
+            display = style.display || "?";
+            visibility = style.visibility || "?";
+          }
+        }
+      } catch (error) {
+        display = "err";
+      }
+      let inline = "";
+      if (node.style) {
+        const attr = typeof node.style.cssText === "string" && node.style.cssText || (typeof node.getAttribute === "function" ? node.getAttribute("style") : "") || "";
+        if (attr.trim()) {
+          inline = ",s:[" + attr.trim().replace(/\s+/g, " ").slice(0, 80) + "]";
+        }
+      }
+      parts.push(tag + "{d:" + display + ",v:" + visibility + inline + "," + describeRect(node) + "}");
+      if (node === stopAt || !node.parentElement) {
+        break;
+      }
+      node = node.parentElement;
+      depth += 1;
+    }
+    return parts.join(" < ");
+  }
+  function nextFrame(timeoutMs) {
+    const tick = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function" ? new Promise((resolve) => window.requestAnimationFrame(() => resolve())) : sleep(16);
+    if (!(timeoutMs > 0)) {
+      return tick;
+    }
+    return Promise.race([tick, sleep(timeoutMs)]);
   }
   function isLayoutReady(panelNode, button) {
     if (!panelNode || !panelNode.isConnected || !button || !button.isConnected) {
+      return false;
+    }
+    if (typeof panelNode.contains === "function" && !panelNode.contains(button)) {
       return false;
     }
     const panelRect = panelNode.getBoundingClientRect();
     if (!panelRect || panelRect.width <= 0 || panelRect.height <= 0) {
       return false;
     }
+    if (isHiddenByStyle(button)) {
+      return true;
+    }
     const rect = button.getBoundingClientRect();
     return !!rect && rect.width > 0 && rect.height > 0;
+  }
+  function isHiddenByStyle(element) {
+    if (!element) {
+      return false;
+    }
+    try {
+      if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+        return false;
+      }
+      const style = window.getComputedStyle(element);
+      if (!style) {
+        return false;
+      }
+      return style.display === "none" || style.visibility === "hidden";
+    } catch (error) {
+      return false;
+    }
+  }
+  function readButtonRect(button) {
+    const rect = button.getBoundingClientRect();
+    if (!rect) {
+      return null;
+    }
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  }
+  function sameRect(a, b) {
+    return Math.abs(a.left - b.left) <= 1 && Math.abs(a.top - b.top) <= 1 && Math.abs(a.width - b.width) <= 1 && Math.abs(a.height - b.height) <= 1;
+  }
+  function isPopupVisible(popup, options2) {
+    if (!popup || !popup.isConnected) {
+      return false;
+    }
+    const style = typeof window !== "undefined" && typeof window.getComputedStyle === "function" ? window.getComputedStyle(popup) : null;
+    const display = style && style.display || popup.style.display || "";
+    const visibility = style && style.visibility || popup.style.visibility || "";
+    if (display === "none" || visibility === "hidden") {
+      return false;
+    }
+    const rect = typeof popup.getBoundingClientRect === "function" ? popup.getBoundingClientRect() : null;
+    const width = (rect && rect.width > 0 ? rect.width : 0) || popup.offsetWidth || 0;
+    const height = (rect && rect.height > 0 ? rect.height : 0) || popup.offsetHeight || 0;
+    if (width <= 0 || height <= 0) {
+      return false;
+    }
+    if (popup.classList && popup.classList.contains(POPUP_MOBILE_CLASS)) {
+      return true;
+    }
+    const viewport = readViewport();
+    if (viewport.width <= 0 || viewport.height <= 0) {
+      return true;
+    }
+    const left = rect ? rect.left : 0;
+    const top = rect ? rect.top : 0;
+    return left < viewport.left + viewport.width && left + width > viewport.left && top < viewport.top + viewport.height && top + height > viewport.top;
+  }
+  async function waitForPopupVisible(popup, timeout) {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (!alive()) {
+        return null;
+      }
+      if (isPopupVisible(popup)) {
+        return popup;
+      }
+      await sleep(40);
+    }
+    return null;
   }
   function placePopup(popup, button, source) {
     if (!popup || !popup.isConnected || typeof popup.getBoundingClientRect !== "function") {
       return "";
     }
-    if (popup.classList && popup.classList.contains("agent-session-popup--mobile")) {
+    if (popup.classList && popup.classList.contains(POPUP_MOBILE_CLASS)) {
       return "";
     }
     const rect = popup.getBoundingClientRect();
@@ -612,31 +827,61 @@ function createAgentPanelAdapter(options) {
     }
   }
   async function revealInManager(id, options2) {
+    const source = options2 && options2.source || "";
+    const targetId = typeof id === "string" ? id : "";
     const current = panel();
     if (!current) {
-      return false;
+      return { ok: false, fail: ADAPTER_FAIL.NO_PANEL, located: false, source };
     }
-    const handle = await openPopup(options2);
+    const handle = await openPopup({
+      source,
+      hideUntilSettled: false,
+      timeout: MANAGER_OPEN_TIMEOUT
+    });
     if (handle.fail) {
-      return false;
+      return {
+        ok: false,
+        fail: handle.fail,
+        located: false,
+        source,
+        stage: handle.stage,
+        waited: handle.waited,
+        rect: handle.rect || "",
+        layout: handle.layout || ""
+      };
     }
     const popup = handle.popup;
     popup.style.visibility = "";
-    const item = await waitForItem(popup, id, 2500);
+    const visible = await waitForPopupVisible(popup, POPUP_WAIT_MS);
     if (!alive()) {
-      return false;
+      return { ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source };
+    }
+    if (!visible) {
+      warn("popup-invisible", "会话管理浮层已经创建但对用户不可见（display:none 或 visibility:hidden，或不在可见视口内），来源：" + (source || "unknown"));
+      return { ok: false, fail: ADAPTER_FAIL.INVISIBLE, located: false, source, stage: "visible" };
+    }
+    if (!targetId) {
+      return { ok: true, fail: "", located: true, source };
+    }
+    const item = await waitForItem(popup, targetId, POPUP_WAIT_MS);
+    if (!alive()) {
+      return { ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source };
     }
     if (!item) {
-      return false;
+      return { ok: true, fail: "", located: false, source, stage: "item" };
     }
-    item.scrollIntoView({ block: "nearest" });
-    item.classList.add("agent-tabs__flash");
-    window.setTimeout(() => {
-      if (item.isConnected) {
-        item.classList.remove("agent-tabs__flash");
-      }
-    }, 1600);
-    return true;
+    try {
+      item.scrollIntoView({ block: "nearest" });
+      item.classList.add("agent-tabs__flash");
+      window.setTimeout(() => {
+        if (item.isConnected) {
+          item.classList.remove("agent-tabs__flash");
+        }
+      }, 1600);
+    } catch (error) {
+      warn("popup-flash", "定位到目标会话后高亮失败：" + describeError(error));
+    }
+    return { ok: true, fail: "", located: true, source };
   }
   function findRenameButton(item) {
     const actions = Array.from(item.querySelectorAll(ITEM_ACTION_SELECTOR)).filter((el) => !el.classList.contains(ITEM_MORE_SELECTOR.replace(".", "")));
@@ -1206,6 +1451,7 @@ var TabBar = class {
     this.lastScrolledActive = "";
     this.refreshing = false;
     this.pendingRefresh = false;
+    this.refreshPromise = null;
     this.timer = 0;
     this.failStreak = 0;
     this.dragId = "";
@@ -1372,24 +1618,59 @@ var TabBar = class {
     this.schedule(0);
   }
   /* ---------- 数据 ---------- */
+  /**
+   * 同步一轮会话列表，返回本轮结果 {status, code, total, complete, at}。
+   *
+   * 调度包装与实际那一轮分开，原因见 0.3.1 的问题：refresh() 在已有刷新时
+   * 只设 pendingRefresh 就返回，调用方以为刷新完了（查找器的「重新加载」
+   * 就是这样提前结束等待的）。现在并发调用共享同一个 refreshPromise，
+   * 并且要等补刷也跑完才 resolve。
+   */
   async refresh() {
     if (this.destroyed) {
-      return;
+      return { status: "aborted", code: 0, total: 0, complete: false, at: Date.now() };
     }
-    if (this.refreshing) {
+    if (this.refreshPromise) {
       this.pendingRefresh = true;
-      return;
+      return this.refreshPromise;
+    }
+    const promise = (async () => {
+      let result = null;
+      for (; ; ) {
+        this.pendingRefresh = false;
+        result = await this.runRefresh();
+        if (this.destroyed || !this.pendingRefresh) {
+          break;
+        }
+      }
+      return result;
+    })();
+    this.refreshPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.refreshPromise === promise) {
+        this.refreshPromise = null;
+      }
+    }
+  }
+  /** 真正跑一轮。只由 refresh() 调用，返回本轮结果。 */
+  async runRefresh() {
+    const at = Date.now();
+    if (this.destroyed) {
+      return { status: "aborted", code: 0, total: 0, complete: false, at };
     }
     this.refreshing = true;
     try {
       const result = await this.ctx.repository.fetchAll();
       if (this.destroyed) {
-        return;
+        return { status: "aborted", code: 0, total: 0, complete: false, at };
       }
       let status = "complete";
       if (!result.complete) {
         status = result.sessions.length === 0 && result.code !== 0 ? "error" : "partial";
       }
+      const stamp = Date.now();
       this.store.lastFetch = {
         code: result.code,
         total: result.total,
@@ -1397,12 +1678,12 @@ var TabBar = class {
         complete: result.complete,
         hasTotal: !!result.hasTotal,
         status,
-        at: Date.now()
+        at: stamp
       };
       this.failStreak = status === "complete" ? 0 : this.failStreak + 1;
       this.store.failStreak = this.failStreak;
       if (status === "complete") {
-        this.store.lastCompleteAt = Date.now();
+        this.store.lastCompleteAt = stamp;
       }
       this.reportWarnings(result, status);
       if (!(status === "error" && result.sessions.length === 0)) {
@@ -1416,12 +1697,15 @@ var TabBar = class {
         this.render(false);
         this.ctx.onSynced();
       }
+      return {
+        status,
+        code: result.code,
+        total: result.total,
+        complete: !!result.complete,
+        at: stamp
+      };
     } finally {
       this.refreshing = false;
-      if (this.pendingRefresh && !this.destroyed) {
-        this.pendingRefresh = false;
-        void this.refresh();
-      }
     }
   }
   reportWarnings(result, status) {
@@ -2082,15 +2366,20 @@ function openSessionPicker(context) {
   let activeIndex = 0;
   let visible = [];
   let debounceTimer = 0;
+  let notice = null;
+  let busy = "";
   const dialog = new import_siyuan.Dialog({
     title: L.pickerTitle,
     width: pickerDialogWidth(),
-    content: '<div class="b3-dialog__content agent-tabs-picker"><input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' + escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '"><div class="agent-tabs-picker__filters" role="tablist">' + FILTERS.map((key) => '<button type="button" class="b3-button b3-button--outline fn__size200" data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' + escapeHtml(labelOf(L, key)) + "</button>").join("") + '</div><div class="agent-tabs-picker__status" data-role="status"></div><div class="agent-tabs-picker__list" data-role="list" role="listbox" aria-label="' + escapeHtml(L.pickerTitle) + '"></div><div class="agent-tabs-picker__footer"><button type="button" class="b3-button b3-button--outline" data-action="retry">' + escapeHtml(L.pickerRetry) + '</button><button type="button" class="b3-button b3-button--outline" data-action="manager">' + escapeHtml(L.pickerOpenManager) + '</button><span class="agent-tabs-picker__hint">' + escapeHtml(L.keyboardHint) + "</span></div></div>"
+    content: '<div class="b3-dialog__content agent-tabs-picker"><input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' + escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '"><div class="agent-tabs-picker__filters" role="tablist">' + FILTERS.map((key) => '<button type="button" class="b3-button b3-button--outline fn__size200" data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' + escapeHtml(labelOf(L, key)) + "</button>").join("") + '</div><div class="agent-tabs-picker__status" data-role="status" aria-live="polite"></div><div class="agent-tabs-picker__list" data-role="list" role="listbox" aria-label="' + escapeHtml(L.pickerTitle) + '"></div><div class="agent-tabs-picker__footer"><button type="button" class="b3-button b3-button--outline" data-action="retry">' + escapeHtml(L.pickerRetry) + '</button><button type="button" class="b3-button b3-button--outline" data-action="manager">' + escapeHtml(L.pickerOpenManager) + '</button><span class="agent-tabs-picker__hint">' + escapeHtml(L.keyboardHint) + "</span></div></div>"
   });
   const root = dialog.element;
   const input = root.querySelector('[data-role="search"]');
   const list = root.querySelector('[data-role="list"]');
   const status = root.querySelector('[data-role="status"]');
+  function alive() {
+    return !!root && root.isConnected !== false;
+  }
   function labelOf(labels, key) {
     if (key === "running") {
       return labels.pickerRunning;
@@ -2119,12 +2408,60 @@ function openSessionPicker(context) {
     visible = all.slice(0, PICKER_RENDER_LIMIT);
     return all.length;
   }
+  function noticeText(total) {
+    if (!notice) {
+      return "";
+    }
+    switch (notice.kind) {
+      case "refreshing":
+        return L.refreshing;
+      case "refreshed":
+        return L.refreshed + " · " + L.pickerTotal.replace("${count}", String(total));
+      case "partial":
+        return L.pickerRefreshPartial;
+      case "failed":
+        return L.pickerRefreshFailed;
+      case "manager":
+        return L.pickerManagerOpening;
+      case "managerFailed":
+        return notice.message || L.pickerManagerFailed;
+      default:
+        return "";
+    }
+  }
+  function managerErrorMessage(fail) {
+    switch (fail) {
+      case ADAPTER_FAIL.NO_PANEL:
+        return L.panelNotOpen;
+      case ADAPTER_FAIL.NO_MENU_BTN:
+        return L.pickerManagerNoMenuBtn;
+      case ADAPTER_FAIL.NO_LAYOUT:
+        return L.pickerManagerNoLayout;
+      case ADAPTER_FAIL.INVISIBLE:
+        return L.pickerManagerInvisible;
+      case ADAPTER_FAIL.NO_POPUP:
+        return L.pickerManagerNoPopup;
+      case ADAPTER_FAIL.NO_ITEM:
+        return L.pickerManagerNotFound;
+      default:
+        return L.pickerManagerFailed;
+    }
+  }
+  function setActionsDisabled(disabled) {
+    root.querySelectorAll("[data-action]").forEach((btn) => {
+      btn.disabled = disabled;
+    });
+  }
   function render() {
     const total = compute();
     if (activeIndex >= visible.length) {
       activeIndex = visible.length > 0 ? visible.length - 1 : 0;
     }
     const parts = [];
+    const text = noticeText(total);
+    if (text) {
+      parts.push(escapeHtml(text));
+    }
     if (total === 0) {
       parts.push(escapeHtml(L.pickerEmpty));
     } else {
@@ -2179,6 +2516,69 @@ function openSessionPicker(context) {
     activeIndex = (activeIndex + delta + visible.length) % visible.length;
     render();
   }
+  async function runRefresh() {
+    if (busy) {
+      return;
+    }
+    busy = "refresh";
+    notice = { kind: "refreshing" };
+    setActionsDisabled(true);
+    render();
+    let result = null;
+    try {
+      result = await context.plugin.refreshNow();
+    } catch (error) {
+      result = { status: "error" };
+    }
+    busy = "";
+    if (!alive()) {
+      return;
+    }
+    const state = result && result.status;
+    if (state === "complete") {
+      notice = { kind: "refreshed" };
+    } else if (state === "partial") {
+      notice = { kind: "partial" };
+    } else {
+      notice = { kind: "failed" };
+    }
+    setActionsDisabled(false);
+    render();
+  }
+  async function runManager() {
+    if (busy) {
+      return;
+    }
+    busy = "manager";
+    notice = { kind: "manager" };
+    setActionsDisabled(true);
+    render();
+    let result = null;
+    try {
+      result = await context.openManager(store.activeId, { source: "picker" });
+    } catch (error) {
+      result = { ok: false, fail: "" };
+    }
+    busy = "";
+    if (!alive()) {
+      return;
+    }
+    if (result && result.ok === true) {
+      setActionsDisabled(false);
+      dialog.destroy();
+      if (result.located === false) {
+        (0, import_siyuan.showMessage)(L.pickerManagerNotFound, 4e3);
+      }
+      return;
+    }
+    if (result && result.fail === ADAPTER_FAIL.ABORTED) {
+      setActionsDisabled(false);
+      return;
+    }
+    notice = { kind: "managerFailed", message: managerErrorMessage(result && result.fail) };
+    setActionsDisabled(false);
+    render();
+  }
   input.addEventListener("input", () => {
     window.clearTimeout(debounceTimer);
     debounceTimer = window.setTimeout(() => {
@@ -2224,19 +2624,16 @@ function openSessionPicker(context) {
     }
     const actionBtn = target.closest("[data-action]");
     if (actionBtn) {
+      if (actionBtn.disabled) {
+        return;
+      }
       const action = actionBtn.getAttribute("data-action");
       if (action === "retry") {
-        void context.plugin.refreshNow();
-        window.setTimeout(() => {
-          if (dialog.element && dialog.element.isConnected) {
-            render();
-          }
-        }, 400);
+        void runRefresh();
         return;
       }
       if (action === "manager") {
-        dialog.destroy();
-        context.openManager(store.activeId, { source: "picker" });
+        void runManager();
         return;
       }
     }
@@ -2416,6 +2813,7 @@ var FALLBACK_LABELS = {
   diagLastSuccess: "最近一次完整同步",
   diagBackoff: "当前轮询间隔",
   diagPending: "待切换目标",
+  diagManager: "最近一次管理入口",
   diagSaveError: "存储最近错误",
   // 会话查找器
   picker: "查找会话",
@@ -2430,6 +2828,19 @@ var FALLBACK_LABELS = {
   pickerIncomplete: "会话列表不完整，结果可能缺失",
   pickerRetry: "重新加载",
   pickerOpenManager: "打开会话管理",
+  // 打开会话管理的过程与失败分类。每个失败码都对应卡在哪一步，
+  // 用户据此知道是等一等、把面板展开，还是直接重试。
+  pickerManagerOpening: "正在打开会话管理…",
+  pickerManagerFailed: "没能打开会话管理，请重试",
+  pickerManagerNoMenuBtn: "当前面板里找不到会话管理入口，请先展开智能体面板",
+  pickerManagerNoLayout: "面板还在展开，布局未稳定，请稍后重试",
+  pickerManagerNoPopup: "会话管理浮层没有出现，请重试",
+  pickerManagerInvisible: "会话管理浮层已创建但不可见，请重试",
+  pickerManagerNotFound: "会话管理已打开，但没有找到这个会话",
+  // 重新加载的三态反馈。完整成功、部分成功、失败必须能分开看，
+  // 不能都落成「没有匹配的会话」。
+  pickerRefreshPartial: "已更新，但列表不完整",
+  pickerRefreshFailed: "刷新失败，下面是已有结果",
   // 未读与完成提醒
   unreadCount: "${count} 个未读",
   markAllRead: "全部标为已读",
@@ -2452,7 +2863,7 @@ var FALLBACK_LABELS = {
 };
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.3.1" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.3.2" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
@@ -2468,6 +2879,8 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.saveChain = Promise.resolve();
     this.pinLocks = /* @__PURE__ */ new Map();
     this.pickerOpen = false;
+    this.managerPromise = null;
+    this.lastManagerResult = null;
     this.settings = Object.assign({}, DEFAULT_SETTINGS);
     this.state = { pins: [], openTabs: [], initialized: false };
     this.store = new SessionStore();
@@ -2839,14 +3252,25 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     };
   }
   /* ---------- 刷新 ---------- */
+  /**
+   * 立刻同步一轮，返回本轮结果 {status, code, total, complete, at}。
+   *
+   * 返回值给查找器的「重新加载」用：那边要等这一轮真跑完才重绘，
+   * 0.3.1 用固定 400ms 定时器猜结束时间，慢请求时会显示旧数据。
+   * 拿不到标签栏时返回 aborted/error，不把「什么都没做」当成成功。
+   */
   async refreshNow() {
     if (this.destroyed || !this.tabBar) {
-      return;
+      return { status: "aborted", code: 0, total: 0, complete: false, at: Date.now() };
     }
-    await this.tabBar.refresh();
+    const result = await this.tabBar.refresh();
     if (!this.destroyed) {
       this.tabBar.schedule();
     }
+    if (result && result.status) {
+      return result;
+    }
+    return { status: "error", code: 0, total: 0, complete: false, at: Date.now() };
   }
   /**
    * 一轮同步结束后处理「完成提醒」：只在设置开启、且该会话不是当前会话时提示。
@@ -3182,16 +3606,41 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
    *
    * options.source 由入口声明（查找器传 "picker"），适配层据此决定浮层定位：
    * 从查找器进入时浮层居中，其他入口保留原生锚点、仅在异常时兜底。
+   *
+   * 返回 Promise<{ok, fail, located}>，不再把结果丢掉：
+   * 0.3.1 的查找器是先销毁自己再 fire-and-forget，原生浮层没打开时用户
+   * 只看到查找器消失、没有任何反馈。
+   *
+   * 并发入口（页签菜单、更多菜单、切换失败提示）共用同一个 managerPromise，
+   * 避免等待期间重复点原生按钮。
    */
   openManager(id, options) {
+    if (this.managerPromise) {
+      return this.managerPromise;
+    }
+    const source = options && options.source || "";
     if (!this.isAlive()) {
-      return;
+      return Promise.resolve({ ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source });
     }
     if (!this.panelElement()) {
       (0, import_siyuan3.showMessage)(this.L.panelNotOpen, 4e3, "error");
-      return;
+      return Promise.resolve({ ok: false, fail: ADAPTER_FAIL.NO_PANEL, located: false, source });
     }
-    void this.adapter.revealInManager(id, options);
+    const promise = this.adapter.revealInManager(id, options || {}).catch((error) => {
+      this.warn("manager-open", "打开会话管理时抛错：" + String(error && error.message || error).slice(0, 160));
+      return { ok: false, fail: ADAPTER_FAIL.NO_POPUP, located: false, source };
+    }).then((result) => {
+      if (result && result.ok === false && result.fail !== ADAPTER_FAIL.ABORTED) {
+        this.lastManagerResult = result;
+      }
+      return result;
+    }).finally(() => {
+      if (this.managerPromise === promise) {
+        this.managerPromise = null;
+      }
+    });
+    this.managerPromise = promise;
+    return promise;
   }
   async nativeAction(id, action) {
     if (!this.isAlive()) {
@@ -3358,6 +3807,25 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.store.pendingSwitchId || L.diagNone,
       this.store.pendingSwitchId ? "warn" : "ok"
     );
+    const manager = this.lastManagerResult;
+    if (manager) {
+      const parts = [manager.fail || L.diagNone];
+      if (manager.stage) {
+        parts.push("@" + manager.stage);
+      }
+      if (typeof manager.waited === "number") {
+        parts.push(manager.waited + "ms");
+      }
+      if (manager.rect) {
+        parts.push(manager.rect);
+      }
+      if (manager.layout) {
+        parts.push(manager.layout);
+      }
+      add(L.diagManager, parts.join(" · "), "warn");
+    } else {
+      add(L.diagManager, L.diagNone, "ok");
+    }
     this.addSyncLines(add, L);
     if (this.store.saveError) {
       add(L.diagSaveError, this.store.saveError, "fail");

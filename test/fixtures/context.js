@@ -22,6 +22,17 @@ export function installGlobals() {
     globalThis.document = doc;
     globalThis.window = globalThis;
     globalThis.Element = StubElement;
+    // 真实思源里 .file-tree .block__icons 的图标默认 display:none，靠 :hover 才显示。
+    // 适配层要按计算样式判断「是不是被样式隐藏」，stub 得能回答这个问题。
+    // 默认返回 block，不设 style 的元素行为与加这个桩之前完全一致。
+    const previousComputed = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (element) => {
+        const style = (element && element.style) || {};
+        return {
+            display: style.display || (element && element.__computedDisplay) || "block",
+            visibility: style.visibility || (element && element.__computedVisibility) || "visible",
+        };
+    };
     globalThis.ResizeObserver = class {
         constructor(callback) {
             this.callback = callback;
@@ -36,6 +47,7 @@ export function installGlobals() {
         globalThis.window = previous.window;
         globalThis.Element = previous.Element;
         globalThis.ResizeObserver = previous.ResizeObserver;
+        globalThis.getComputedStyle = previousComputed;
     };
 }
 

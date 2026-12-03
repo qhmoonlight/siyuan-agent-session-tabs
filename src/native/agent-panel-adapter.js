@@ -19,9 +19,15 @@ import {
     ITEM_MORE_SELECTOR,
     CHECKED_SELECTOR,
     POPUP_LAYOUT_MAX_FRAMES,
+    POPUP_LAYOUT_MAX_MS,
     POPUP_VIEWPORT_MARGIN,
+    POPUP_WAIT_MS,
+    MANAGER_OPEN_TIMEOUT,
 } from "../constants.js";
 import {findById, sleep} from "../utils/dom.js";
+
+/** 移动端全屏浮层的标记类。这类浮层保持原生布局，不套用桌面坐标规则。 */
+const POPUP_MOBILE_CLASS = "agent-session-popup--mobile";
 
 /** 原生操作可能失败的原因，上层据此决定提示文案。 */
 export const ADAPTER_FAIL = {
@@ -32,6 +38,7 @@ export const ADAPTER_FAIL = {
     NO_RENAME: "no-rename",
     NO_DELETE: "no-delete",
     NO_LAYOUT: "no-layout",
+    INVISIBLE: "invisible",
     ABORTED: "aborted",
 };
 
@@ -251,45 +258,131 @@ export function createAgentPanelAdapter(options) {
     }
 
     /**
-     * 打开会话浮层（若未打开），返回 {popup, created, searchValue, button, fallback}。
+     * 打开会话浮层（若未打开），返回 {popup, created, searchValue, button, fallback, source}。
      * searchValue 用于结束后还原用户原本的搜索词。
      *
      * options.source 说明是谁要开这个浮层（"picker" 表示从查找器发起），
      * 定位策略据此区分，不把「从查找器打开」与「从标签菜单打开」混为一谈。
+     * options.hideUntilSettled === false 时浮层自创建起就可见（管理入口用）。
+     * options.timeout 覆盖等浮层出现的上限（管理入口用 MANAGER_OPEN_TIMEOUT）。
+     *
+     * 失败时返回 {fail, stage, waited, source}：stage 说明卡在哪一步
+     * （panel/button/layout/recheck/click/popup/place），便于区分
+     * 「没点到」「没创建」「创建了但不可见」。
      */
     async function openPopup(options) {
         const source = (options && options.source) || "";
+        // 管理入口自己保持可见，避免「先隐藏再展示」中间那一段空窗；
+        // 切换、重命名这些内部操作仍然先隐藏、定位完再展示，免得用户看到跳位。
+        const hideUntilSettled = !(options && options.hideUntilSettled === false);
+        const timeout = (options && options.timeout > 0) ? options.timeout : POPUP_WAIT_MS;
+        const started = Date.now();
+        // layout 是「布局判定逐项摘要」，只在布局相关阶段才有值。
+        // 它和 rect 并存：rect 只有一个按钮矩形，分不出
+        // 「面板矩形为 0」「按钮矩形为 0」「按钮不属于这个面板」这三件事，
+        // 而这三件事的修法完全不同。
+        const fail = (code, stage, layoutText) => ({
+            fail: code,
+            stage,
+            waited: Date.now() - started,
+            rect: describeRect(button),
+            layout: layoutText || "",
+            source,
+        });
+
         const current = panel();
         if (!current) {
-            return {fail: ADAPTER_FAIL.NO_PANEL};
+            return fail(ADAPTER_FAIL.NO_PANEL, "panel");
         }
         const existing = document.querySelector(POPUP_SELECTOR);
         if (existing) {
             // 用户自己开着的浮层不该被我们挪位置，只还原可见性。
             const input = existing.querySelector(SEARCH_SELECTOR);
-            return {popup: existing, created: false, searchValue: input ? input.value : "", button: null, fallback: ""};
+            if (hideUntilSettled === false) {
+                existing.style.visibility = "";
+            }
+            return {
+                popup: existing, created: false, searchValue: input ? input.value : "",
+                button: null, fallback: "", source,
+            };
         }
         const button = current.querySelector(MENU_BTN_SELECTOR);
         if (!button) {
             warn("menu-btn-miss", "面板里找不到会话管理按钮 " + MENU_BTN_SELECTOR +
                 "，无法用点击的方式操作会话");
-            return {fail: ADAPTER_FAIL.NO_MENU_BTN};
+            return fail(ADAPTER_FAIL.NO_MENU_BTN, "button");
         }
         // 面板正在展开/动画中时按钮矩形可能是 0 或离屏，
         // 这时候 click() 会让原生按坏掉的 rect 定位浮层，直接甩到左上角。
         const ready = await waitForLayout(current, button);
-        if (!ready) {
-            return {fail: ADAPTER_FAIL.NO_LAYOUT};
+        if (ready === false) {
+            return fail(ADAPTER_FAIL.NO_LAYOUT, "layout", describeLayout(current, button));
         }
-        button.click();
-        const popup = await waitForPopup(2000, true);
+        // 点击前再校验一次：等待期间面板可能被替换、按钮可能被移除。
+        // ready === "forced" 时按钮矩形还在动，这一帧可能刚好量到 0，
+        // 但「还在动」不等于「不能用」——只校验身份，尺寸交给后面的定位兜底。
+        const stillOurs = alive() && panel() === current && button.isConnected &&
+            (typeof current.contains !== "function" || current.contains(button));
+        const measuredNow = stillOurs && isLayoutReady(current, button);
+        if (!stillOurs || (!measuredNow && ready !== "forced")) {
+            return fail(alive() ? ADAPTER_FAIL.NO_LAYOUT : ADAPTER_FAIL.ABORTED, "recheck",
+                describeLayout(current, button));
+        }
+        if (ready === "forced" && !measuredNow) {
+            warn("popup-layout-unsettled", "点击前这一帧按钮尺寸为 0（" +
+                describeLayout(current, button) + "），仍继续，由定位兜底");
+        }
+        try {
+            button.click();
+        } catch (error) {
+            warn("popup-click", "调用原生会话菜单按钮时抛错：" + describeError(error));
+            return fail(ADAPTER_FAIL.NO_POPUP, "click");
+        }
+        // 点完只等，超时也不再点一次：原生 toggle() 在渲染中会忽略重复点击，
+        // 而浮层状态不明时再点一下可能正好把它关掉。
+        const popup = await waitForPopup(timeout, hideUntilSettled);
         if (!popup) {
-            return {fail: ADAPTER_FAIL.NO_POPUP};
+            return fail(alive() ? ADAPTER_FAIL.NO_POPUP : ADAPTER_FAIL.ABORTED, "popup");
         }
         // 自己拉起的浮层才由我们定位；原生异步算坐标可能已经把它甩到角落。
-        const fallback = await settlePopup(popup, button, source);
-        const input = popup.querySelector(SEARCH_SELECTOR);
-        return {popup, created: true, searchValue: input ? input.value : "", button, fallback};
+        try {
+            const fallback = await settlePopup(popup, button, source);
+            const input = popup.querySelector(SEARCH_SELECTOR);
+            return {popup, created: true, searchValue: input ? input.value : "", button, fallback, source};
+        } catch (error) {
+            warn("popup-place", "浮层出现后定位失败：" + describeError(error));
+            return fail(ADAPTER_FAIL.NO_POPUP, "place");
+        }
+    }
+
+    /** 异常转成一行可读摘要，不把会话正文写进诊断。 */
+    function describeError(error) {
+        if (!error) {
+            return "unknown";
+        }
+        return String(error.message || error.name || error).slice(0, 160);
+    }
+
+    /** 把按钮矩形压成一行摘要，用于区分「零尺寸」「离屏」「正常但没出现浮层」。 */
+    function describeRect(element) {
+        if (!element) {
+            return "no-element";
+        }
+        if (typeof element.getBoundingClientRect !== "function") {
+            return "no-rect";
+        }
+        let rect = null;
+        try {
+            rect = element.getBoundingClientRect();
+        } catch (error) {
+            return "rect-error";
+        }
+        if (!rect) {
+            return "no-rect";
+        }
+        const round = (value) => Math.round(Number(value) || 0);
+        return round(rect.left) + "," + round(rect.top) + " " +
+            round(rect.width) + "x" + round(rect.height);
     }
 
     /**
@@ -297,40 +390,262 @@ export function createAgentPanelAdapter(options) {
      *
      * 用有限帧而不是固定延时的原因：0.2x/0.3.0 里 200ms、500ms 这类定时值
      * 在不同机器、不同负载下都不稳。这里最多等 POPUP_LAYOUT_MAX_FRAMES 帧，
-     * 超时就明确失败，绝不点击一个零尺寸的按钮。
+     * 每帧最多 POPUP_LAYOUT_MAX_MS 毫秒（后台标签页里 rAF 可能一直不回调，
+     * 光有帧数上限等于没有上限），超时就明确失败，绝不点击零尺寸的按钮。
+     *
+     * 判定条件不只看「有没有正尺寸」：面板正在展开动画中时按钮是有尺寸的，
+     * 但矩形每帧都在变，这时候点下去原生会按中间态的 rect 定位。
+     * 所以要求连续两帧矩形基本一致，越过动画中间态。
      */
     async function waitForLayout(panelNode, button) {
+        // 返回值三态：
+        //   true     —— 矩形已静止，理想状态；
+        //   "forced" —— 等满预算仍未静止，但按钮仍属于这个面板，可以带着
+        //               settlePopup 的位置兜底继续；
+        //   false    —— 按钮/面板已经没了，真没救。
+        //
+        // 为什么必须有 "forced" 这一档：0.3.2 首版要求「连续两帧矩形基本一致」
+        // 才放行，否则直接失败。可按钮矩形是否静止跟「能不能打开浮层」本来
+        // 就不是一回事——原生按按钮矩形摆的位置，我们在 settlePopup() 里
+        // 一定会重算并写回 left/top。把「尚未静止」当成致命错误，等于让本来
+        // 能成功的场景 100% 失败（实测症状：查找器里点「打开会话管理」永远
+        // 报「面板还在展开，布局未稳定」，浮层一次都没打开过）。
+        let previous = null;
+        // 至少要量到过一次正尺寸，才谈得上「还没静止」。
+        // 一直零尺寸的按钮不点——那是面板真的收起/没渲染好，
+        // 点下去原生会拿着零矩形去定位，浮层必然落到左上角。
+        let measurable = false;
         for (let frame = 0; frame < POPUP_LAYOUT_MAX_FRAMES; frame++) {
             if (!alive()) {
                 return false;
             }
-            if (isLayoutReady(panelNode, button)) {
+            // 面板被换掉了：手里这个按钮属于旧面板，不能拿陈旧引用继续点。
+            if (panelNode !== panel()) {
+                return false;
+            }
+            if (!isLayoutReady(panelNode, button)) {
+                previous = null;
+                await nextFrame(POPUP_LAYOUT_MAX_MS);
+                continue;
+            }
+            measurable = true;
+            const rect = readButtonRect(button);
+            if (rect && previous && sameRect(rect, previous)) {
                 return true;
             }
-            await nextFrame();
+            previous = rect;
+            await nextFrame(POPUP_LAYOUT_MAX_MS);
+        }
+        // 等满了：只要量到过正尺寸、按钮还在、还属于这个面板，就继续，
+        // 位置交给 settlePopup。矩形一直动的常见原因是插件自己的
+        // ResizeObserver/轮询在重绘标签栏，它跟「能不能打开浮层」无关。
+        if (measurable && alive() && panelNode === panel() && button && button.isConnected &&
+            typeof panelNode.contains === "function" && panelNode.contains(button)) {
+            warn("popup-layout-unsettled", "会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES +
+                " 帧内没静止（" + describeLayout(panelNode, button) +
+                "），继续打开，浮层出现后由定位兜底修正");
+            return "forced";
         }
         warn("popup-layout", "面板或会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES +
-            " 帧内没有形成有效布局，已放弃打开原生浮层以免它落到屏幕角落");
+            " 帧（每帧上限 " + POPUP_LAYOUT_MAX_MS + "ms）内不可用（" +
+            describeLayout(panelNode, button) + "），已放弃打开原生浮层以免它落到屏幕角落");
         return false;
     }
 
-    function nextFrame() {
-        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-            return new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+    /**
+     * 把「到底哪一项不满足」写成一行摘要。
+     *
+     * 0.3.2 首版只有一个 rect 字段，零尺寸和不属于同一面板都长一个样，
+     * 光看诊断行分不出原因。这里把每项判定逐条标出来。
+     */
+    function describeLayout(panelNode, button) {
+        const parts = [];
+        parts.push("panel:" + (panelNode && panelNode.isConnected ? "ok" : "gone"));
+        parts.push("btn:" + (button && button.isConnected ? "ok" : "gone"));
+        if (panelNode && button && typeof panelNode.contains === "function") {
+            parts.push("own:" + (panelNode.contains(button) ? "ok" : "nested-elsewhere"));
         }
-        return sleep(16);
+        parts.push("prect:" + describeRect(panelNode));
+        parts.push("brect:" + describeRect(button));
+        // 矩形为 0 时，光知道「它是 0」不够——得知道是哪一层把它压没的。
+        // 沿按钮往上最多走 6 层，把每层的 display/visibility/矩形带出来。
+        parts.push("chain:" + describeChain(button, panelNode));
+        return parts.join(" ");
+    }
+
+    /**
+     * 从按钮沿 parentElement 往上走，把每层的 display / visibility / 尺寸写出来。
+     *
+     * 只看按钮自己的 rect 分不出「按钮被 display:none」「顶栏被收起」
+     * 「整条路径都在但宽度被压成 0」这三种情况，而这三种修法完全不同。
+     * 最多走 6 层，超出就截断，避免诊断行过长。
+     */
+    function describeChain(element, stopAt) {
+        if (!element) {
+            return "no-element";
+        }
+        const parts = [];
+        let node = element;
+        let depth = 0;
+        while (node && depth < 6) {
+            // 之前只取 class 列表的第一个，结果把 fn__none 这种真正的元凶
+            // 截没了——诊断行显示 d:none 却看不出为什么。现在全带上。
+            const raw = node.className ? String(node.className).trim() : "";
+            const tag = (raw ? raw.replace(/\s+/g, ".") : node.nodeName) || "?";
+            let display = "?";
+            let visibility = "?";
+            try {
+                if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+                    const style = window.getComputedStyle(node);
+                    if (style) {
+                        display = style.display || "?";
+                        visibility = style.visibility || "?";
+                    }
+                }
+            } catch (error) {
+                display = "err";
+            }
+            // 类名里没有 fn__none、原生也没搜到操作它的代码，却算出来 d:none，
+            // 那就只剩内联 style 一种可能。把 style 属性原文也带出来。
+            let inline = "";
+            if (node.style) {
+                const attr = (typeof node.style.cssText === "string" && node.style.cssText) ||
+                    (typeof node.getAttribute === "function" ? node.getAttribute("style") : "") || "";
+                if (attr.trim()) {
+                    inline = ",s:[" + attr.trim().replace(/\s+/g, " ").slice(0, 80) + "]";
+                }
+            }
+            parts.push(tag + "{d:" + display + ",v:" + visibility + inline + "," +
+                describeRect(node) + "}");
+            if (node === stopAt || !node.parentElement) {
+                break;
+            }
+            node = node.parentElement;
+            depth += 1;
+        }
+        return parts.join(" < ");
+    }
+
+    /** 一帧。带超时是因为后台标签页里 requestAnimationFrame 可能不回调。 */
+    function nextFrame(timeoutMs) {
+        const tick = (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function")
+            ? new Promise((resolve) => window.requestAnimationFrame(() => resolve()))
+            : sleep(16);
+        if (!(timeoutMs > 0)) {
+            return tick;
+        }
+        return Promise.race([tick, sleep(timeoutMs)]);
     }
 
     function isLayoutReady(panelNode, button) {
         if (!panelNode || !panelNode.isConnected || !button || !button.isConnected) {
             return false;
         }
+        // 按钮必须仍属于当前面板，否则说明面板被替换过，手里是陈旧引用。
+        if (typeof panelNode.contains === "function" && !panelNode.contains(button)) {
+            return false;
+        }
         const panelRect = panelNode.getBoundingClientRect();
         if (!panelRect || panelRect.width <= 0 || panelRect.height <= 0) {
             return false;
         }
+        // 思源基础样式把 .file-tree .block__icons 里的图标默认设为 display:none，
+        // 只有 .file-tree:hover 时才 display:flex。从查找器点「打开会话管理」时，
+        // 鼠标在查找器上，面板没有 :hover，按钮必然 0×0 —— 这不是「布局没就绪」，
+        // 是面板图标本来就要悬停才显示。此时按钮仍可点击（click() 不看可见性），
+        // 原生按 0 矩形定位出的左上角位置，由 settlePopup() 重新居中兜住。
+        if (isHiddenByStyle(button)) {
+            return true;
+        }
         const rect = button.getBoundingClientRect();
         return !!rect && rect.width > 0 && rect.height > 0;
+    }
+
+    /** 计算样式里 display 为 none（或 visibility 为 hidden）时返回 true。 */
+    function isHiddenByStyle(element) {
+        if (!element) {
+            return false;
+        }
+        try {
+            if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+                return false;
+            }
+            const style = window.getComputedStyle(element);
+            if (!style) {
+                return false;
+            }
+            return style.display === "none" || style.visibility === "hidden";
+        } catch (error) {
+            return false;
+        }
+    }
+
+    function readButtonRect(button) {
+        const rect = button.getBoundingClientRect();
+        if (!rect) {
+            return null;
+        }
+        return {left: rect.left, top: rect.top, width: rect.width, height: rect.height};
+    }
+
+    /** 「基本一致」= 四边差值都在 1px 内，容得下亚像素取整。 */
+    function sameRect(a, b) {
+        return Math.abs(a.left - b.left) <= 1 && Math.abs(a.top - b.top) <= 1 &&
+            Math.abs(a.width - b.width) <= 1 && Math.abs(a.height - b.height) <= 1;
+    }
+
+    /**
+     * 浮层是否真的对用户可见。
+     *
+     * 「创建出来了」不等于「看得到」：原生先请求第一页会话再插入浮层，
+     * 中间那段是 display:none 的空壳；也可能被我们自己设成 visibility:hidden 后没还原。
+     * 桌面端还要求与视口相交，免得报「已打开」而实际甩在屏幕外。
+     */
+    function isPopupVisible(popup, options) {
+        if (!popup || !popup.isConnected) {
+            return false;
+        }
+        const style = (typeof window !== "undefined" && typeof window.getComputedStyle === "function")
+            ? window.getComputedStyle(popup)
+            : null;
+        const display = (style && style.display) || popup.style.display || "";
+        const visibility = (style && style.visibility) || popup.style.visibility || "";
+        if (display === "none" || visibility === "hidden") {
+            return false;
+        }
+        const rect = typeof popup.getBoundingClientRect === "function" ? popup.getBoundingClientRect() : null;
+        const width = (rect && rect.width > 0 ? rect.width : 0) || popup.offsetWidth || 0;
+        const height = (rect && rect.height > 0 ? rect.height : 0) || popup.offsetHeight || 0;
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        // 移动端是全屏原生布局，带位移动画，不套用桌面坐标规则。
+        if (popup.classList && popup.classList.contains(POPUP_MOBILE_CLASS)) {
+            return true;
+        }
+        const viewport = readViewport();
+        if (viewport.width <= 0 || viewport.height <= 0) {
+            return true;
+        }
+        const left = rect ? rect.left : 0;
+        const top = rect ? rect.top : 0;
+        return left < viewport.left + viewport.width && left + width > viewport.left &&
+            top < viewport.top + viewport.height && top + height > viewport.top;
+    }
+
+    /** 等浮层真正可见。返回浮层或 null。 */
+    async function waitForPopupVisible(popup, timeout) {
+        const start = Date.now();
+        while (Date.now() - start < timeout) {
+            if (!alive()) {
+                return null;
+            }
+            if (isPopupVisible(popup)) {
+                return popup;
+            }
+            await sleep(40);
+        }
+        return null;
     }
 
     /**
@@ -345,7 +660,7 @@ export function createAgentPanelAdapter(options) {
             return "";
         }
         // 移动端的浮层是原生全屏布局，不该被桌面居中规则改写。
-        if (popup.classList && popup.classList.contains("agent-session-popup--mobile")) {
+        if (popup.classList && popup.classList.contains(POPUP_MOBILE_CLASS)) {
             return "";
         }
         const rect = popup.getBoundingClientRect();
@@ -429,36 +744,80 @@ export function createAgentPanelAdapter(options) {
     /**
      * 原生「打开会话管理并定位」，只做高亮，不切换。
      *
+     * 返回 {ok, fail, located}：
+     *  - ok 表示管理浮层确实打开、可见（桌面端还要求与视口相交）；
+     *  - located 表示可选目标是否定位成功，没有 id 时算成功；
+     *  - 有 id 但列表里找不到时 **不** 回报打开失败，浮层照常留着让用户自己找。
+     *
+     * 调用方（查找器）必须先看到 ok === true 才能关掉自己，
+     * 这是 0.3.1 那个「查找器先消失、原生浮层没出现」的根因。
+     *
      * options.source 由调用方声明入口（查找器传 "picker"），
      * 适配层据此决定浮层定位策略。
      */
     async function revealInManager(id, options) {
+        const source = (options && options.source) || "";
+        const targetId = typeof id === "string" ? id : "";
         const current = panel();
         if (!current) {
-            return false;
+            return {ok: false, fail: ADAPTER_FAIL.NO_PANEL, located: false, source};
         }
-        const handle = await openPopup(options);
+        const handle = await openPopup({
+            source,
+            hideUntilSettled: false,
+            timeout: MANAGER_OPEN_TIMEOUT,
+        });
         if (handle.fail) {
-            return false;
+            return {
+                ok: false,
+                fail: handle.fail,
+                located: false,
+                source,
+                stage: handle.stage,
+                waited: handle.waited,
+                rect: handle.rect || "",
+                layout: handle.layout || "",
+            };
         }
         const popup = handle.popup;
-        // 定位已完成（settlePopup），再恢复可见性并定位条目。
+        // 定位已完成（settlePopup），再恢复可见性。
         popup.style.visibility = "";
-        const item = await waitForItem(popup, id, 2500);
+        // 「创建出来了」不等于「用户看得到」：原生是先请求第一页会话再插入浮层，
+        // 中间那段是空壳；也可能被我们自己隐藏后没还原。
+        const visible = await waitForPopupVisible(popup, POPUP_WAIT_MS);
         if (!alive()) {
-            return false;
+            return {ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source};
+        }
+        if (!visible) {
+            warn("popup-invisible", "会话管理浮层已经创建但对用户不可见" +
+                "（display:none 或 visibility:hidden，或不在可见视口内），来源：" + (source || "unknown"));
+            return {ok: false, fail: ADAPTER_FAIL.INVISIBLE, located: false, source, stage: "visible"};
+        }
+        // 没有活动会话：打开即成功，不需要定位。
+        if (!targetId) {
+            return {ok: true, fail: "", located: true, source};
+        }
+        const item = await waitForItem(popup, targetId, POPUP_WAIT_MS);
+        if (!alive()) {
+            return {ok: false, fail: ADAPTER_FAIL.ABORTED, located: false, source};
         }
         if (!item) {
-            return false;
+            // 浮层已经打开了，只是没找到这条会话（可能已被删除）。
+            // 这时保留浮层让用户自己翻，不要误报成「打开失败」。
+            return {ok: true, fail: "", located: false, source, stage: "item"};
         }
-        item.scrollIntoView({block: "nearest"});
-        item.classList.add("agent-tabs__flash");
-        window.setTimeout(() => {
-            if (item.isConnected) {
-                item.classList.remove("agent-tabs__flash");
-            }
-        }, 1600);
-        return true;
+        try {
+            item.scrollIntoView({block: "nearest"});
+            item.classList.add("agent-tabs__flash");
+            window.setTimeout(() => {
+                if (item.isConnected) {
+                    item.classList.remove("agent-tabs__flash");
+                }
+            }, 1600);
+        } catch (error) {
+            warn("popup-flash", "定位到目标会话后高亮失败：" + describeError(error));
+        }
+        return {ok: true, fail: "", located: true, source};
     }
 
     /**

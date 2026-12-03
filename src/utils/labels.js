@@ -62,6 +62,7 @@ const FALLBACK_LABELS = {
     diagLastSuccess: "最近一次完整同步",
     diagBackoff: "当前轮询间隔",
     diagPending: "待切换目标",
+    diagManager: "最近一次管理入口",
     diagSaveError: "存储最近错误",
 
     // 会话查找器
@@ -77,6 +78,19 @@ const FALLBACK_LABELS = {
     pickerIncomplete: "会话列表不完整，结果可能缺失",
     pickerRetry: "重新加载",
     pickerOpenManager: "打开会话管理",
+    // 打开会话管理的过程与失败分类。每个失败码都对应卡在哪一步，
+    // 用户据此知道是等一等、把面板展开，还是直接重试。
+    pickerManagerOpening: "正在打开会话管理…",
+    pickerManagerFailed: "没能打开会话管理，请重试",
+    pickerManagerNoMenuBtn: "当前面板里找不到会话管理入口，请先展开智能体面板",
+    pickerManagerNoLayout: "面板还在展开，布局未稳定，请稍后重试",
+    pickerManagerNoPopup: "会话管理浮层没有出现，请重试",
+    pickerManagerInvisible: "会话管理浮层已创建但不可见，请重试",
+    pickerManagerNotFound: "会话管理已打开，但没有找到这个会话",
+    // 重新加载的三态反馈。完整成功、部分成功、失败必须能分开看，
+    // 不能都落成「没有匹配的会话」。
+    pickerRefreshPartial: "已更新，但列表不完整",
+    pickerRefreshFailed: "刷新失败，下面是已有结果",
 
     // 未读与完成提醒
     unreadCount: "${count} 个未读",

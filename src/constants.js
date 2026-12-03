@@ -88,5 +88,13 @@ export const PICKER_DEBOUNCE = 120;
 // 拉起原生会话浮层前，等待面板与菜单按钮形成有效布局的最大帧数。
 // 用帧数而不是毫秒：不同机器上定时器精度不一样，帧数至少跟真实渲染同步。
 export const POPUP_LAYOUT_MAX_FRAMES = 20;
+// 帧数的真实时间上限。后台标签页或渲染节流时 requestAnimationFrame 可能长时间
+// 不回调，光有帧数上限等于没有上限，所以每一帧最多等这么久。
+export const POPUP_LAYOUT_MAX_MS = 600;
 // 浮层坐标与视口边缘之间保留的空白。
 export const POPUP_VIEWPORT_MARGIN = 12;
+// 「打开会话管理」的等待上限。原生要先请求第一页会话再插入浮层，
+// 比内部切换慢得多，所以单独给一个更大的值。
+export const MANAGER_OPEN_TIMEOUT = 4000;
+// 内部操作（切换会话、重命名、删除）等浮层出现的上限，沿用 0.3.1 的值。
+export const POPUP_WAIT_MS = 2000;
