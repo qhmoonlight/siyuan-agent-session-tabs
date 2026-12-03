@@ -82,3 +82,11 @@ export const SETTINGS_LIMITS = {
 export const PICKER_RENDER_LIMIT = 100;
 // 搜索输入防抖。
 export const PICKER_DEBOUNCE = 120;
+
+/* ---------- 原生浮层定位 ---------- */
+
+// 拉起原生会话浮层前，等待面板与菜单按钮形成有效布局的最大帧数。
+// 用帧数而不是毫秒：不同机器上定时器精度不一样，帧数至少跟真实渲染同步。
+export const POPUP_LAYOUT_MAX_FRAMES = 20;
+// 浮层坐标与视口边缘之间保留的空白。
+export const POPUP_VIEWPORT_MARGIN = 12;

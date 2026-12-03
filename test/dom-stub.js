@@ -305,7 +305,34 @@ export class StubElement {
     }
 
     getBoundingClientRect() {
+        // 定位相关的用例需要真实尺寸（面板/按钮/浮层各不相同），
+        // 默认给一个非零矩形，用例里可用 setRect 覆盖。
+        if (this.rect) {
+            const rect = this.rect;
+            return {
+                left: rect.left,
+                top: rect.top,
+                right: rect.left + rect.width,
+                bottom: rect.top + rect.height,
+                width: rect.width,
+                height: rect.height,
+            };
+        }
         return {left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20};
+    }
+
+    /** 只有测试会调用：显式指定尺寸与位置，用来模拟面板展开中/离屏等情况。 */
+    setRect(left, top, width, height) {
+        this.rect = {left, top, width, height};
+        return this;
+    }
+
+    get offsetWidth() {
+        return this.rect ? this.rect.width : 0;
+    }
+
+    get offsetHeight() {
+        return this.rect ? this.rect.height : 0;
     }
 
     contains(node) {

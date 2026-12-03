@@ -4,7 +4,8 @@
     display: flex;
     align-items: stretch;
     flex-shrink: 0;
-    height: 30px;
+    /* 32px 是为了容纳 28px 主按钮：上下各留 1px，窄屏也不再压缩图标 */
+    height: 32px;
     box-sizing: border-box;
     padding: 0 4px;
     gap: 2px;
@@ -22,7 +23,7 @@
     gap: 4px;
     flex: 1;
     min-width: 0;
-    padding: 0 4px;
+    padding: 0 6px;
     border-radius: var(--b3-border-radius-small, 3px);
     cursor: pointer;
     color: var(--b3-theme-on-surface);
@@ -41,12 +42,21 @@
     text-overflow: ellipsis;
 }
 
+/* 菜单与箭头各自的尺寸不同，不能共用一个宽高，否则要么菜单太小要么箭头太大 */
 .agent-tabs__toggle-icon {
-    width: 10px;
-    height: 10px;
     flex-shrink: 0;
     fill: currentColor;
-    opacity: .65;
+    opacity: .85;
+}
+
+.agent-tabs__toggle-menu {
+    width: 16px;
+    height: 16px;
+}
+
+.agent-tabs__toggle-arrow {
+    width: 14px;
+    height: 14px;
 }
 
 .agent-tabs--compact .agent-tabs__toggle {
@@ -179,9 +189,10 @@
     text-overflow: ellipsis;
 }
 
+/* 固定图标：状态位，不做成主按钮尺寸，但从 9px 提到 12px 保证可辨 */
 .agent-tabs__pin {
-    width: 9px;
-    height: 9px;
+    width: 12px;
+    height: 12px;
     flex-shrink: 0;
     fill: currentColor;
     opacity: .5;
@@ -213,21 +224,21 @@
     50% { transform: scale(.62); opacity: .45; }
 }
 
-/* 关闭按钮 */
+/* 关闭按钮：18px 触达区、内部 12px 图标，仍只占页签末端的状态位 */
 .agent-tabs__close {
     display: none;
     align-items: center;
     justify-content: center;
-    width: 14px;
-    height: 14px;
+    width: 18px;
+    height: 18px;
     flex-shrink: 0;
     border-radius: 2px;
     opacity: .55;
 }
 
 .agent-tabs__close svg {
-    width: 8px;
-    height: 8px;
+    width: 12px;
+    height: 12px;
     fill: currentColor;
 }
 
@@ -241,30 +252,30 @@
     opacity: 1;
 }
 
-/* 右侧操作按钮 */
+/* 右侧操作按钮：28px 触达区 + 16px 图标，三按钮总占用约 90px，属有意取舍 */
 .agent-tabs__actions {
     display: flex;
     align-items: center;
-    gap: 1px;
+    gap: 2px;
     flex-shrink: 0;
-    padding-left: 2px;
+    padding-left: 4px;
 }
 
 .agent-tabs__btn {
     display: flex;
     align-items: center;
     justify-content: center;
-    width: 22px;
-    height: 22px;
+    width: 28px;
+    height: 28px;
     border-radius: var(--b3-border-radius-small, 3px);
     cursor: pointer;
     color: var(--b3-theme-on-surface);
-    opacity: .7;
+    opacity: .85;
 }
 
 .agent-tabs__btn svg {
-    width: 12px;
-    height: 12px;
+    width: 16px;
+    height: 16px;
     fill: currentColor;
 }
 
@@ -340,10 +351,10 @@
     color: var(--b3-theme-on-surface);
 }
 
-/* 移动端与窄屏进一步压缩 */
+/* 移动端与窄屏：只保栏高与按钮基线，不缩图标；页签本身仍按原样压缩 */
 @media (max-width: 520px) {
     .agent-tabs {
-        height: 28px;
+        height: 32px;
     }
 
     .agent-tabs__item {
@@ -407,15 +418,17 @@
 /* 折叠态里的未读数量徽标 */
 .agent-tabs__toggle-badge {
     flex-shrink: 0;
-    min-width: 16px;
-    height: 15px;
+    min-width: 17px;
+    height: 17px;
     padding: 0 4px;
-    border-radius: 8px;
+    border-radius: 9px;
     background: var(--b3-theme-error, #e53935);
     color: #fff;
-    font-size: 10px;
-    line-height: 15px;
+    font-size: 11px;
+    line-height: 17px;
     text-align: center;
+    /* 99+ 之类的三位内容不能换行撑高徽标 */
+    white-space: nowrap;
 }
 
 /* 折叠态仍然保留查找入口，所以 toggle 与三个按钮并存 */
@@ -434,6 +447,9 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .agent-tabs-picker__filters {
@@ -455,18 +471,21 @@
 }
 
 .agent-tabs-picker__list {
-    max-height: 340px;
+    max-height: 45vh;
     overflow-y: auto;
     border: 1px solid var(--b3-border-color);
     border-radius: var(--b3-border-radius);
 }
 
+/* 条目改成「标题一行、元信息一行」，不再用横向三列 */
 .agent-tabs-picker__item {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    padding: 7px 10px;
     font-size: 13px;
+    line-height: 1.45;
     cursor: pointer;
     border-bottom: 1px solid var(--b3-border-color);
 }
@@ -485,12 +504,23 @@
     outline-offset: -2px;
 }
 
+/* 标题完整换行，不再单行省略：目标是把标题读全，不是把截断从一行变成三行 */
 .agent-tabs-picker__title {
-    flex: 1;
+    display: block;
     min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    width: 100%;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+}
+
+/* 元信息独立成行，多个状态与时间可换行，不会互相挤压 */
+.agent-tabs-picker__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    min-width: 0;
 }
 
 .agent-tabs-picker__marks {
@@ -505,6 +535,8 @@
     color: var(--b3-theme-on-surface);
     opacity: .6;
     font-variant-numeric: tabular-nums;
+    /* 日期和时间不能从中间断开 */
+    white-space: nowrap;
 }
 
 .agent-tabs-picker__empty {
@@ -518,13 +550,15 @@
 .agent-tabs-picker__footer {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
     padding-top: 8px;
     border-top: 1px solid var(--b3-border-color);
 }
 
 .agent-tabs-picker__hint {
-    flex: 1;
+    flex: 1 1 160px;
+    min-width: 0;
     text-align: right;
     font-size: 11px;
     color: var(--b3-theme-on-surface);

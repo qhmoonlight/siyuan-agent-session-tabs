@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.3.0 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.3.1 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -63,6 +63,8 @@ var SETTINGS_LIMITS = {
 };
 var PICKER_RENDER_LIMIT = 100;
 var PICKER_DEBOUNCE = 120;
+var POPUP_LAYOUT_MAX_FRAMES = 20;
+var POPUP_VIEWPORT_MARGIN = 12;
 
 // src/api/request.js
 function createRequester(fetchPost2, timeoutOverride) {
@@ -300,8 +302,64 @@ var ADAPTER_FAIL = {
   NO_ITEM: "no-item",
   NO_RENAME: "no-rename",
   NO_DELETE: "no-delete",
+  NO_LAYOUT: "no-layout",
   ABORTED: "aborted"
 };
+function readViewport() {
+  const vv = typeof window !== "undefined" ? window.visualViewport : null;
+  if (vv && vv.width > 0 && vv.height > 0) {
+    return { left: vv.offsetLeft || 0, top: vv.offsetTop || 0, width: vv.width, height: vv.height };
+  }
+  const width = typeof window !== "undefined" && window.innerWidth || 0;
+  const height = typeof window !== "undefined" && window.innerHeight || 0;
+  return { left: 0, top: 0, width, height };
+}
+function clampToViewport(left, top, width, height, viewport, margin) {
+  const gap = Number.isFinite(margin) ? margin : POPUP_VIEWPORT_MARGIN;
+  const minLeft = viewport.left + gap;
+  const minTop = viewport.top + gap;
+  const maxLeft = viewport.left + viewport.width - gap - width;
+  const maxTop = viewport.top + viewport.height - gap - height;
+  return {
+    left: Math.round(Math.min(Math.max(left, minLeft), Math.max(minLeft, maxLeft))),
+    top: Math.round(Math.min(Math.max(top, minTop), Math.max(minTop, maxTop)))
+  };
+}
+function computePopupPosition(options) {
+  const viewport = options.viewport;
+  const size = options.size;
+  const margin = options.margin;
+  const anchor = options.anchor;
+  const strategy = options.strategy;
+  const centered = {
+    left: viewport.left + (viewport.width - size.width) / 2,
+    top: viewport.top + (viewport.height - size.height) / 2
+  };
+  if (strategy !== "anchor" || !anchor || anchor.width <= 0 || anchor.height <= 0) {
+    return {
+      position: clampToViewport(centered.left, centered.top, size.width, size.height, viewport, margin),
+      fallback: strategy === "anchor" ? "anchor-invalid" : ""
+    };
+  }
+  const anchoredLeft = anchor.left;
+  const anchoredTop = anchor.bottom + 4;
+  const clamped = clampToViewport(
+    anchoredLeft,
+    anchoredTop,
+    size.width,
+    size.height,
+    viewport,
+    margin
+  );
+  const anchorVisible = anchor.bottom > viewport.top && anchor.top < viewport.top + viewport.height && anchor.right > viewport.left && anchor.left < viewport.left + viewport.width;
+  if (!anchorVisible) {
+    return {
+      position: clampToViewport(centered.left, centered.top, size.width, size.height, viewport, margin),
+      fallback: "anchor-offscreen"
+    };
+  }
+  return { position: clamped, fallback: "" };
+}
 function createAgentPanelAdapter(options) {
   const getPanel = options.getPanel;
   const warn = options.warn || (() => {
@@ -422,28 +480,96 @@ function createAgentPanelAdapter(options) {
     }
     return found;
   }
-  async function openPopup() {
+  async function openPopup(options2) {
+    const source = options2 && options2.source || "";
     const current = panel();
     if (!current) {
       return { fail: ADAPTER_FAIL.NO_PANEL };
     }
-    let popup = document.querySelector(POPUP_SELECTOR);
-    if (popup) {
-      const input2 = popup.querySelector(SEARCH_SELECTOR);
-      return { popup, created: false, searchValue: input2 ? input2.value : "", button: null };
+    const existing = document.querySelector(POPUP_SELECTOR);
+    if (existing) {
+      const input2 = existing.querySelector(SEARCH_SELECTOR);
+      return { popup: existing, created: false, searchValue: input2 ? input2.value : "", button: null, fallback: "" };
     }
     const button = current.querySelector(MENU_BTN_SELECTOR);
     if (!button) {
       warn("menu-btn-miss", "面板里找不到会话管理按钮 " + MENU_BTN_SELECTOR + "，无法用点击的方式操作会话");
       return { fail: ADAPTER_FAIL.NO_MENU_BTN };
     }
+    const ready = await waitForLayout(current, button);
+    if (!ready) {
+      return { fail: ADAPTER_FAIL.NO_LAYOUT };
+    }
     button.click();
-    popup = await waitForPopup(2e3, true);
+    const popup = await waitForPopup(2e3, true);
     if (!popup) {
       return { fail: ADAPTER_FAIL.NO_POPUP };
     }
+    const fallback = await settlePopup(popup, button, source);
     const input = popup.querySelector(SEARCH_SELECTOR);
-    return { popup, created: true, searchValue: input ? input.value : "", button };
+    return { popup, created: true, searchValue: input ? input.value : "", button, fallback };
+  }
+  async function waitForLayout(panelNode, button) {
+    for (let frame = 0; frame < POPUP_LAYOUT_MAX_FRAMES; frame++) {
+      if (!alive()) {
+        return false;
+      }
+      if (isLayoutReady(panelNode, button)) {
+        return true;
+      }
+      await nextFrame();
+    }
+    warn("popup-layout", "面板或会话菜单按钮在 " + POPUP_LAYOUT_MAX_FRAMES + " 帧内没有形成有效布局，已放弃打开原生浮层以免它落到屏幕角落");
+    return false;
+  }
+  function nextFrame() {
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      return new Promise((resolve) => window.requestAnimationFrame(() => resolve()));
+    }
+    return sleep(16);
+  }
+  function isLayoutReady(panelNode, button) {
+    if (!panelNode || !panelNode.isConnected || !button || !button.isConnected) {
+      return false;
+    }
+    const panelRect = panelNode.getBoundingClientRect();
+    if (!panelRect || panelRect.width <= 0 || panelRect.height <= 0) {
+      return false;
+    }
+    const rect = button.getBoundingClientRect();
+    return !!rect && rect.width > 0 && rect.height > 0;
+  }
+  function placePopup(popup, button, source) {
+    if (!popup || !popup.isConnected || typeof popup.getBoundingClientRect !== "function") {
+      return "";
+    }
+    if (popup.classList && popup.classList.contains("agent-session-popup--mobile")) {
+      return "";
+    }
+    const rect = popup.getBoundingClientRect();
+    const width = rect.width > 0 ? rect.width : popup.offsetWidth || 0;
+    const height = rect.height > 0 ? rect.height : popup.offsetHeight || 0;
+    if (width <= 0 || height <= 0) {
+      return "";
+    }
+    const anchorRect = button && button.isConnected ? button.getBoundingClientRect() : null;
+    const result = computePopupPosition({
+      strategy: source === "picker" ? "center" : "anchor",
+      viewport: readViewport(),
+      size: { width, height },
+      anchor: anchorRect,
+      margin: POPUP_VIEWPORT_MARGIN
+    });
+    popup.style.left = result.position.left + "px";
+    popup.style.top = result.position.top + "px";
+    return result.fallback;
+  }
+  async function settlePopup(popup, button, source) {
+    await nextFrame();
+    if (!alive()) {
+      return "";
+    }
+    return placePopup(popup, button, source);
   }
   function closePopup(handle, popup) {
     if (!popup || !popup.isConnected) {
@@ -485,18 +611,21 @@ function createAgentPanelAdapter(options) {
       closePopup(handle, popup);
     }
   }
-  async function revealInManager(id) {
+  async function revealInManager(id, options2) {
     const current = panel();
     if (!current) {
       return false;
     }
-    const handle = await openPopup();
+    const handle = await openPopup(options2);
     if (handle.fail) {
       return false;
     }
     const popup = handle.popup;
     popup.style.visibility = "";
     const item = await waitForItem(popup, id, 2500);
+    if (!alive()) {
+      return false;
+    }
     if (!item) {
       return false;
     }
@@ -1132,7 +1261,7 @@ var TabBar = class {
     const el = document.createElement("div");
     el.className = "agent-tabs";
     el.setAttribute("data-agent-tabs", "1");
-    el.innerHTML = '<div class="agent-tabs__toggle" data-action="toggle" role="button" tabindex="-1" aria-haspopup="menu"><svg class="agent-tabs__toggle-icon"><use xlink:href="#iconMenu"></use></svg><span class="agent-tabs__toggle-label"></span><span class="agent-tabs__toggle-badge" hidden></span><svg class="agent-tabs__toggle-icon"><use xlink:href="#iconDown"></use></svg></div><div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div><div class="agent-tabs__actions"><button class="agent-tabs__btn" type="button" data-action="new"></button><button class="agent-tabs__btn" type="button" data-action="picker"></button><button class="agent-tabs__btn" type="button" data-action="more" aria-haspopup="menu"></button></div>';
+    el.innerHTML = '<div class="agent-tabs__toggle" data-action="toggle" role="button" tabindex="-1" aria-haspopup="menu"><svg class="agent-tabs__toggle-icon agent-tabs__toggle-menu"><use xlink:href="#iconMenu"></use></svg><span class="agent-tabs__toggle-label"></span><span class="agent-tabs__toggle-badge" hidden></span><svg class="agent-tabs__toggle-icon agent-tabs__toggle-arrow"><use xlink:href="#iconDown"></use></svg></div><div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div><div class="agent-tabs__actions"><button class="agent-tabs__btn" type="button" data-action="new"></button><button class="agent-tabs__btn" type="button" data-action="picker"></button><button class="agent-tabs__btn" type="button" data-action="more" aria-haspopup="menu"></button></div>';
     this.el = el;
     this.scroller = el.querySelector(".agent-tabs__scroll");
     this.toggleLabel = el.querySelector(".agent-tabs__toggle-label");
@@ -1905,6 +2034,46 @@ var TabBar = class {
 
 // src/ui/session-picker.js
 var import_siyuan = require("siyuan");
+
+// src/ui/picker-view.js
+function pickerDialogWidth() {
+  return "min(720px, calc(100vw - 32px))";
+}
+function formatTime(value) {
+  const at = Number(value);
+  if (!Number.isFinite(at) || at <= 0) {
+    return "";
+  }
+  const date = new Date(at);
+  const pad = (num) => num < 10 ? "0" + num : String(num);
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+}
+function pickerItemHtml(options) {
+  const session = options.session;
+  const L = options.L;
+  const title = session.title || L.untitled;
+  const marks = [];
+  if (options.running) {
+    marks.push(L.tabRunning);
+  }
+  if (options.unread && !options.running) {
+    marks.push(L.tabDone);
+  }
+  if (options.pinned) {
+    marks.push(L.tabPinned);
+  }
+  const meta = [];
+  if (marks.length > 0) {
+    meta.push('<span class="agent-tabs-picker__marks">' + escapeHtml(marks.join(" · ")) + "</span>");
+  }
+  const time = formatTime(session.updatedAt);
+  if (time) {
+    meta.push('<span class="agent-tabs-picker__time">' + escapeHtml(time) + "</span>");
+  }
+  return '<div class="agent-tabs-picker__item' + (options.index === options.activeIndex ? " is-active" : "") + '" role="option" aria-selected="' + (options.index === options.activeIndex) + '" data-id="' + escapeHtml(session.id) + '" data-index="' + options.index + '"><span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" + (meta.length > 0 ? '<span class="agent-tabs-picker__meta">' + meta.join("") + "</span>" : "") + "</div>";
+}
+
+// src/ui/session-picker.js
 var FILTERS = ["all", "running", "unread"];
 function openSessionPicker(context) {
   const L = context.plugin.L;
@@ -1915,7 +2084,7 @@ function openSessionPicker(context) {
   let debounceTimer = 0;
   const dialog = new import_siyuan.Dialog({
     title: L.pickerTitle,
-    width: "560px",
+    width: pickerDialogWidth(),
     content: '<div class="b3-dialog__content agent-tabs-picker"><input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' + escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '"><div class="agent-tabs-picker__filters" role="tablist">' + FILTERS.map((key) => '<button type="button" class="b3-button b3-button--outline fn__size200" data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' + escapeHtml(labelOf(L, key)) + "</button>").join("") + '</div><div class="agent-tabs-picker__status" data-role="status"></div><div class="agent-tabs-picker__list" data-role="list" role="listbox" aria-label="' + escapeHtml(L.pickerTitle) + '"></div><div class="agent-tabs-picker__footer"><button type="button" class="b3-button b3-button--outline" data-action="retry">' + escapeHtml(L.pickerRetry) + '</button><button type="button" class="b3-button b3-button--outline" data-action="manager">' + escapeHtml(L.pickerOpenManager) + '</button><span class="agent-tabs-picker__hint">' + escapeHtml(L.keyboardHint) + "</span></div></div>"
   });
   const root = dialog.element;
@@ -1978,36 +2147,19 @@ function openSessionPicker(context) {
       list.innerHTML = '<div class="agent-tabs-picker__empty">' + escapeHtml(L.pickerEmpty) + "</div>";
       return;
     }
-    list.innerHTML = visible.map((session, index) => {
-      const title = session.title || L.untitled;
-      const running = session.agentRunning;
-      const unread = store.isUnread(session.id);
-      const pinned = context.plugin.isPinned(session.id) || session.pinnedAt > 0;
-      const marks = [];
-      if (running) {
-        marks.push(L.tabRunning);
-      }
-      if (unread && !running) {
-        marks.push(L.tabDone);
-      }
-      if (pinned) {
-        marks.push(L.tabPinned);
-      }
-      return '<div class="agent-tabs-picker__item' + (index === activeIndex ? " is-active" : "") + '" role="option" aria-selected="' + (index === activeIndex) + '" data-id="' + escapeHtml(session.id) + '" data-index="' + index + '"><span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" + (marks.length > 0 ? '<span class="agent-tabs-picker__marks">' + escapeHtml(marks.join(" · ")) + "</span>" : "") + '<span class="agent-tabs-picker__time">' + escapeHtml(formatTime(session.updatedAt)) + "</span></div>";
-    }).join("");
+    list.innerHTML = visible.map((session, index) => pickerItemHtml({
+      session,
+      L,
+      index,
+      activeIndex,
+      running: session.agentRunning,
+      unread: store.isUnread(session.id),
+      pinned: context.plugin.isPinned(session.id) || session.pinnedAt > 0
+    })).join("");
     const active = list.querySelector(".agent-tabs-picker__item.is-active");
     if (active && typeof active.scrollIntoView === "function") {
       active.scrollIntoView({ block: "nearest" });
     }
-  }
-  function formatTime(value) {
-    const at = Number(value);
-    if (!Number.isFinite(at) || at <= 0) {
-      return "";
-    }
-    const date = new Date(at);
-    const pad = (num) => num < 10 ? "0" + num : String(num);
-    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
   }
   function choose(index) {
     const session = visible[index];
@@ -2084,7 +2236,7 @@ function openSessionPicker(context) {
       }
       if (action === "manager") {
         dialog.destroy();
-        context.openManager(store.activeId);
+        context.openManager(store.activeId, { source: "picker" });
         return;
       }
     }
@@ -2300,7 +2452,7 @@ var FALLBACK_LABELS = {
 };
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.3.0" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.3.1" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
@@ -3025,7 +3177,13 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     });
   }
   /* ---------- 复用原生交互 ---------- */
-  openManager(id) {
+  /**
+   * 打开原生会话管理并定位。
+   *
+   * options.source 由入口声明（查找器传 "picker"），适配层据此决定浮层定位：
+   * 从查找器进入时浮层居中，其他入口保留原生锚点、仅在异常时兜底。
+   */
+  openManager(id, options) {
     if (!this.isAlive()) {
       return;
     }
@@ -3033,7 +3191,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       (0, import_siyuan3.showMessage)(this.L.panelNotOpen, 4e3, "error");
       return;
     }
-    void this.adapter.revealInManager(id);
+    void this.adapter.revealInManager(id, options);
   }
   async nativeAction(id, action) {
     if (!this.isAlive()) {
@@ -3066,7 +3224,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       plugin: this,
       store: this.store,
       switchTo: (id) => this.switchTo(id),
-      openManager: (id) => this.openManager(id)
+      openManager: (id, options) => this.openManager(id, options)
     });
     const originalDestroy = dialog.destroy.bind(dialog);
     dialog.destroy = () => {

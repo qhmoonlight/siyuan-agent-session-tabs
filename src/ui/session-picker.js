@@ -8,6 +8,7 @@
 import {Dialog} from "siyuan";
 import {PICKER_DEBOUNCE, PICKER_RENDER_LIMIT} from "../constants.js";
 import {escapeHtml} from "../utils/dom.js";
+import {pickerDialogWidth, pickerItemHtml} from "./picker-view.js";
 
 const FILTERS = ["all", "running", "unread"];
 
@@ -22,7 +23,7 @@ export function openSessionPicker(context) {
 
     const dialog = new Dialog({
         title: L.pickerTitle,
-        width: "560px",
+        width: pickerDialogWidth(),
         content: '<div class="b3-dialog__content agent-tabs-picker">' +
             '<input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' +
             escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '">' +
@@ -112,46 +113,20 @@ export function openSessionPicker(context) {
             return;
         }
 
-        list.innerHTML = visible.map((session, index) => {
-            const title = session.title || L.untitled;
-            const running = session.agentRunning;
-            const unread = store.isUnread(session.id);
-            const pinned = context.plugin.isPinned(session.id) || session.pinnedAt > 0;
-            const marks = [];
-            if (running) {
-                marks.push(L.tabRunning);
-            }
-            if (unread && !running) {
-                marks.push(L.tabDone);
-            }
-            if (pinned) {
-                marks.push(L.tabPinned);
-            }
-            return '<div class="agent-tabs-picker__item' + (index === activeIndex ? " is-active" : "") + '"' +
-                ' role="option" aria-selected="' + (index === activeIndex) + '"' +
-                ' data-id="' + escapeHtml(session.id) + '" data-index="' + index + '">' +
-                '<span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" +
-                (marks.length > 0 ? '<span class="agent-tabs-picker__marks">' +
-                    escapeHtml(marks.join(" · ")) + "</span>" : "") +
-                '<span class="agent-tabs-picker__time">' + escapeHtml(formatTime(session.updatedAt)) + "</span>" +
-                "</div>";
-        }).join("");
+        list.innerHTML = visible.map((session, index) => pickerItemHtml({
+            session,
+            L,
+            index,
+            activeIndex,
+            running: session.agentRunning,
+            unread: store.isUnread(session.id),
+            pinned: context.plugin.isPinned(session.id) || session.pinnedAt > 0,
+        })).join("");
 
         const active = list.querySelector(".agent-tabs-picker__item.is-active");
         if (active && typeof active.scrollIntoView === "function") {
             active.scrollIntoView({block: "nearest"});
         }
-    }
-
-    function formatTime(value) {
-        const at = Number(value);
-        if (!Number.isFinite(at) || at <= 0) {
-            return "";
-        }
-        const date = new Date(at);
-        const pad = (num) => (num < 10 ? "0" + num : String(num));
-        return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
-            " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
     }
 
     function choose(index) {
@@ -233,7 +208,9 @@ export function openSessionPicker(context) {
             }
             if (action === "manager") {
                 dialog.destroy();
-                context.openManager(store.activeId);
+                // 声明入口来源：查找器是居中的模态框，原生浮层从这里拉起时
+                // 贴原生按钮锚点会跑到屏幕角落，适配层据此改走视口居中。
+                context.openManager(store.activeId, {source: "picker"});
                 return;
             }
         }

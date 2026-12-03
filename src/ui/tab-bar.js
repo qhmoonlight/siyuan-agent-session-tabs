@@ -110,10 +110,10 @@ export class TabBar {
         el.setAttribute("data-agent-tabs", "1");
         el.innerHTML = '<div class="agent-tabs__toggle" data-action="toggle" role="button"' +
             ' tabindex="-1" aria-haspopup="menu">' +
-            '<svg class="agent-tabs__toggle-icon"><use xlink:href="#iconMenu"></use></svg>' +
+            '<svg class="agent-tabs__toggle-icon agent-tabs__toggle-menu"><use xlink:href="#iconMenu"></use></svg>' +
             '<span class="agent-tabs__toggle-label"></span>' +
             '<span class="agent-tabs__toggle-badge" hidden></span>' +
-            '<svg class="agent-tabs__toggle-icon"><use xlink:href="#iconDown"></use></svg>' +
+            '<svg class="agent-tabs__toggle-icon agent-tabs__toggle-arrow"><use xlink:href="#iconDown"></use></svg>' +
             "</div>" +
             '<div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div>' +
             '<div class="agent-tabs__actions">' +

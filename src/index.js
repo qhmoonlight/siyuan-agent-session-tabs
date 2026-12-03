@@ -833,7 +833,13 @@ export default class AgentSessionTabs extends Plugin {
 
     /* ---------- 复用原生交互 ---------- */
 
-    openManager(id) {
+    /**
+     * 打开原生会话管理并定位。
+     *
+     * options.source 由入口声明（查找器传 "picker"），适配层据此决定浮层定位：
+     * 从查找器进入时浮层居中，其他入口保留原生锚点、仅在异常时兜底。
+     */
+    openManager(id, options) {
         if (!this.isAlive()) {
             return;
         }
@@ -841,7 +847,7 @@ export default class AgentSessionTabs extends Plugin {
             showMessage(this.L.panelNotOpen, 4000, "error");
             return;
         }
-        void this.adapter.revealInManager(id);
+        void this.adapter.revealInManager(id, options);
     }
 
     async nativeAction(id, action) {
@@ -878,7 +884,7 @@ export default class AgentSessionTabs extends Plugin {
             plugin: this,
             store: this.store,
             switchTo: (id) => this.switchTo(id),
-            openManager: (id) => this.openManager(id),
+            openManager: (id, options) => this.openManager(id, options),
         });
         const originalDestroy = dialog.destroy.bind(dialog);
         dialog.destroy = () => {
