@@ -363,3 +363,170 @@
         animation: none;
     }
 }
+
+/* ---------- 0.3.0 新增 ---------- */
+
+/* 页签成为真正的可聚焦控件：焦点必须看得见，且不能只靠颜色区分 */
+.agent-tabs__item:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+    border-color: var(--b3-theme-primary);
+}
+
+.agent-tabs__item:focus-visible .agent-tabs__label {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+/* 关闭按钮改成真 button，键盘 Tab 进来时才需要显示，其它时候靠悬停 */
+.agent-tabs__close {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+}
+
+.agent-tabs__close:focus-visible {
+    display: flex;
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -1px;
+    opacity: 1;
+}
+
+/* 切换已发起、原生还没确认：只做低调的等待提示，不提前高亮成选中 */
+.agent-tabs__item--pending {
+    border-color: var(--b3-theme-primary);
+    border-style: dashed;
+}
+
+.agent-tabs__item--pending .agent-tabs__dot {
+    animation: agent-tabs-pulse 1s ease-in-out infinite;
+}
+
+/* 折叠态里的未读数量徽标 */
+.agent-tabs__toggle-badge {
+    flex-shrink: 0;
+    min-width: 16px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: var(--b3-theme-error, #e53935);
+    color: #fff;
+    font-size: 10px;
+    line-height: 15px;
+    text-align: center;
+}
+
+/* 折叠态仍然保留查找入口，所以 toggle 与三个按钮并存 */
+.agent-tabs--compact .agent-tabs__toggle {
+    display: flex;
+}
+
+/* 极窄情况下页签整体隐藏，动作按钮保留 */
+.agent-tabs--compact .agent-tabs__scroll {
+    display: none;
+}
+
+/* ---------- 会话查找器 ---------- */
+
+.agent-tabs-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.agent-tabs-picker__filters {
+    display: flex;
+    gap: 6px;
+}
+
+.agent-tabs-picker__filters [aria-selected="true"] {
+    background: var(--b3-theme-primary);
+    border-color: var(--b3-theme-primary);
+    color: #fff;
+}
+
+.agent-tabs-picker__status {
+    font-size: 12px;
+    color: var(--b3-theme-on-surface);
+    opacity: .72;
+    min-height: 16px;
+}
+
+.agent-tabs-picker__list {
+    max-height: 340px;
+    overflow-y: auto;
+    border: 1px solid var(--b3-border-color);
+    border-radius: var(--b3-border-radius);
+}
+
+.agent-tabs-picker__item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    font-size: 13px;
+    cursor: pointer;
+    border-bottom: 1px solid var(--b3-border-color);
+}
+
+.agent-tabs-picker__item:last-child {
+    border-bottom: 0;
+}
+
+.agent-tabs-picker__item.is-active,
+.agent-tabs-picker__item:hover {
+    background: var(--b3-theme-surface-lighter);
+}
+
+.agent-tabs-picker__item.is-active {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+}
+
+.agent-tabs-picker__title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.agent-tabs-picker__marks {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--b3-theme-primary);
+}
+
+.agent-tabs-picker__time {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--b3-theme-on-surface);
+    opacity: .6;
+    font-variant-numeric: tabular-nums;
+}
+
+.agent-tabs-picker__empty {
+    padding: 16px 8px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--b3-theme-on-surface);
+    opacity: .6;
+}
+
+.agent-tabs-picker__footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--b3-border-color);
+}
+
+.agent-tabs-picker__hint {
+    flex: 1;
+    text-align: right;
+    font-size: 11px;
+    color: var(--b3-theme-on-surface);
+    opacity: .6;
+}

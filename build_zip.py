@@ -1,22 +1,34 @@
-"""打包 siyuan-agent-session-tabs 的 package.zip。
+"""
+发布包构建。
 
-与 0.2.1 的区别：条目路径强制正斜杠、时间戳固定，同样的输入必然得到同样的
-sha256，方便发布后回下载比对。只用标准库，不引入依赖。
+0.3.0 起源码在 src/、产物在仓库根（index.js、index.css），发布包只装产物。
+这里多做两件以前没有的事：
+1. 打包前先跑一次 `node scripts/build.mjs --check`，确认产物就是当前源码的构建结果，
+   避免把忘了重新构建的旧产物发出去。
+2. 检查清单声明的文件都真实存在，缺任何一个直接失败，不生成半成品 zip。
+
+产物必须可复现：固定时间戳、固定权限位、固定条目顺序，同样的源码打两次
+sha256 必须一致（发布流程里会拿下载回来的包再比一次）。
 
 用法：
-    python build_zip.py            # 产物写到 ../dist/package.zip
-    python build_zip.py --out X    # 指定输出
+    python build_zip.py                 # 构建并写 dist/package.zip
+    python build_zip.py --out other.zip # 指定输出路径
+    python build_zip.py --skip-check    # 跳过构建一致性检查（不建议）
 """
-from __future__ import annotations
-
-import argparse
 import hashlib
+import json
 import os
+import subprocess
+import sys
 import zipfile
 
-# 集市规则：包根必须有 README.md、plugin.json、index.js；
-# 清单里声明的 icon 必须在包里；i18n 目录随包带上。
-FILES = [
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DIST = os.path.join(ROOT, "dist")
+OUT = os.path.join(DIST, "package.zip")
+FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+# 条目顺序固定，保证同样的源码打出同样的字节。
+ITEMS = [
     "plugin.json",
     "index.js",
     "index.css",
@@ -27,43 +39,69 @@ FILES = [
     "i18n/en_US.json",
 ]
 
-# 固定时间戳（1980-01-01 00:00:00，zip 格式的下限），保证可复现。
-FIXED_DATE_TIME = (1980, 1, 1, 0, 0, 0)
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+def check_build() -> bool:
+    node = os.environ.get("DSH_NODE") or "node"
+    try:
+        result = subprocess.run(
+            [node, os.path.join(ROOT, "scripts", "build.mjs"), "--check"],
+            cwd=ROOT, capture_output=True, text=True,
+        )
+    except FileNotFoundError:
+        print("找不到 node，无法校验构建产物；用 --skip-check 可以跳过。", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        print(result.stdout.strip() or result.stderr.strip(), file=sys.stderr)
+        return False
+    return True
+
+
+def collect() -> list:
+    entries = []
+    for name in ITEMS:
+        path = os.path.join(ROOT, name.replace("/", os.sep))
+        if not os.path.isfile(path):
+            raise SystemExit("缺少发布文件：" + name)
+        entries.append((name, path))
+    return entries
 
 
 def build(out_path: str) -> str:
-    missing = [name for name in FILES if not os.path.isfile(os.path.join(ROOT, name))]
-    if missing:
-        raise SystemExit("缺少文件，无法打包：" + ", ".join(missing))
-
+    entries = collect()
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name in FILES:
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for name, path in entries:
             info = zipfile.ZipInfo(name.replace(os.sep, "/"), date_time=FIXED_DATE_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
-            # 0644：普通文件，避免出现符号链接等非常规条目
-            info.external_attr = (0o100644 & 0xFFFF) << 16
             info.create_system = 3
-            with open(os.path.join(ROOT, name), "rb") as handle:
-                archive.writestr(info, handle.read())
-
+            info.external_attr = (0o100644 & 0xFFFF) << 16
+            with open(path, "rb") as handle:
+                zf.writestr(info, handle.read())
     with open(out_path, "rb") as handle:
-        digest = hashlib.sha256(handle.read()).hexdigest()
-    size = os.path.getsize(out_path)
-    print("Package:", out_path)
-    print("Entries :", len(FILES))
-    print("Bytes   :", size)
-    print("SHA256  :", digest)
-    return digest
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default=os.path.join(ROOT, "..", "dist", "package.zip"))
-    args = parser.parse_args()
-    build(os.path.abspath(args.out))
+    out_path = OUT
+    skip_check = False
+    args = sys.argv[1:]
+    for index, arg in enumerate(args):
+        if arg == "--out" and index + 1 < len(args):
+            out_path = os.path.abspath(args[index + 1])
+        elif arg == "--skip-check":
+            skip_check = True
+
+    if not skip_check and not check_build():
+        print("构建产物与源码不一致，先运行 node scripts/build.mjs。", file=sys.stderr)
+        raise SystemExit(1)
+
+    manifest = json.load(open(os.path.join(ROOT, "plugin.json"), encoding="utf-8"))
+    sha = build(out_path)
+    size = os.path.getsize(out_path)
+    print("package " + manifest.get("version", "?") + " -> " + out_path)
+    print("  size   " + str(size) + " B")
+    print("  sha256 " + sha)
+    print("  items  " + ", ".join(ITEMS))
 
 
 if __name__ == "__main__":

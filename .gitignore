@@ -7,3 +7,6 @@ CON
 dist/
 .idea/
 .vscode/
+
+# 构建依赖与本地缓存
+node_modules/
