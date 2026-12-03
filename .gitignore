@@ -10,3 +10,7 @@ dist/
 
 # 构建依赖与本地缓存
 node_modules/
+
+# 一次性排查与方案草稿，不随仓库分发
+docs/
+test/loader.js
