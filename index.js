@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.3.2 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.0 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -46,23 +46,56 @@ var REQUEST_TIMEOUT = 12e3;
 var SESSIONS_PAGE_SIZE = 100;
 var SESSIONS_MAX_PAGES = 50;
 var SESSIONS_PAGE_RETRY = 2;
+var POLL_BACKOFF_STEPS = [15, 30, 60];
 var SWITCH_TIMEOUT = 8e3;
 var SWITCH_CONFIRM_TIMEOUT = 1600;
 var SCHEMA_VERSION = 2;
+var CONTENT_SCAN_LIMIT = 60;
 var DEFAULT_SETTINGS = {
   pollInterval: 15,
   hotkeys: true,
   maxTabWidth: 168,
   // 非当前会话运行结束时是否弹一条思源内提示。默认关闭：
   // 后台会话完成属于"知道就好"，默认弹窗会变成打扰。
-  completionToast: false
+  completionToast: false,
+  // 正文搜索的候选上限。跟着设置走而不是写死，因为机器差异很大：
+  // 老机器读一条几 MB 的 getSession 要半秒，快的机器可以多扫一些。
+  contentScanLimit: CONTENT_SCAN_LIMIT,
+  // 是否把正文索引留在本地，默认开启。
+  // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
+  // 代价是正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
+  persistContentIndex: true
 };
 var SETTINGS_LIMITS = {
   pollInterval: [5, 60],
-  maxTabWidth: [96, 260]
+  maxTabWidth: [96, 260],
+  // 下限不能是 0：0 会让正文搜索直接失效。
+  contentScanLimit: [1, 500]
 };
+function normalizeContentScanLimit(value) {
+  const number = typeof value === "string" ? Number(value.trim()) : Number(value);
+  const limits = SETTINGS_LIMITS.contentScanLimit;
+  if (!Number.isFinite(number) || !Number.isInteger(number)) {
+    return DEFAULT_SETTINGS.contentScanLimit;
+  }
+  if (number < limits[0] || number > limits[1]) {
+    return DEFAULT_SETTINGS.contentScanLimit;
+  }
+  return number;
+}
 var PICKER_RENDER_LIMIT = 100;
 var PICKER_DEBOUNCE = 120;
+var CONTENT_MIN_QUERY = 2;
+var CONTENT_DEBOUNCE = 250;
+var CONTENT_CONCURRENCY = 2;
+var CONTENT_BATCH = 8;
+var CONTENT_SNIPPET_PAD = 40;
+var CONTENT_CACHE_SESSIONS = 12;
+var CONTENT_CACHE_CHARS = 3e6;
+var CONTENT_PARSER_VERSION = 1;
+var CONTENT_DISK_CHARS = 1e6;
+var CONTENT_DISK_ENTRIES = 500;
+var CONTENT_SAVE_DELAY = 1500;
 var POPUP_LAYOUT_MAX_FRAMES = 20;
 var POPUP_LAYOUT_MAX_MS = 600;
 var POPUP_VIEWPORT_MARGIN = 12;
@@ -204,13 +237,13 @@ function createSessionRepository(request, isAlive) {
     let msg = "";
     let endedNaturally = false;
     let stoppedEarly = false;
+    let lastPageSize = 0;
     for (let page = 1; page <= SESSIONS_MAX_PAGES; page++) {
       if (!alive()) {
         stoppedEarly = true;
         break;
       }
       let response = null;
-      let failed = false;
       for (let attempt = 0; attempt <= SESSIONS_PAGE_RETRY; attempt++) {
         if (!alive()) {
           stoppedEarly = true;
@@ -228,7 +261,6 @@ function createSessionRepository(request, isAlive) {
         if (response && response.ok) {
           break;
         }
-        failed = true;
         if (attempt < SESSIONS_PAGE_RETRY) {
           await sleep(120 * (attempt + 1));
           if (!alive()) {
@@ -246,12 +278,10 @@ function createSessionRepository(request, isAlive) {
         stoppedEarly = true;
         break;
       }
-      if (failed) {
-        code = 0;
-      }
       pages = page;
       const data = response.data || {};
       const list = Array.isArray(data.sessions) ? data.sessions : [];
+      lastPageSize = list.length;
       const reported = Number(data.total);
       if (Number.isFinite(reported) && reported >= 0) {
         total = reported;
@@ -265,13 +295,15 @@ function createSessionRepository(request, isAlive) {
           added++;
         }
       }
-      if (!list.length || !added || hasTotal && collected.size >= total) {
+      const shortPage = lastPageSize < SESSIONS_PAGE_SIZE;
+      const totalSatisfied = !hasTotal || collected.size >= total;
+      if (!list.length || !added || shortPage && totalSatisfied) {
         endedNaturally = true;
         break;
       }
     }
     const sessions = Array.from(collected.values());
-    const complete = hasTotal ? sessions.length >= total : endedNaturally;
+    const complete = endedNaturally && (!hasTotal || sessions.length >= total);
     return {
       sessions,
       total: hasTotal ? total : sessions.length,
@@ -295,6 +327,877 @@ function createSessionRepository(request, isAlive) {
     })).filter((session) => session.id);
   }
   return { fetchAll, normalize };
+}
+
+// src/api/content-repository.js
+var TEXT_ENTRY_TYPES = /* @__PURE__ */ new Set(["user", "assistant"]);
+var IGNORED_ENTRY_TYPES = /* @__PURE__ */ new Set(["thinking", "snapshot", "confirm", "question", "error", "system"]);
+function normalizeText(value) {
+  return String(value).replace(/\s+/g, " ").trim();
+}
+function segmentsFromEntries(entries) {
+  const segments = [];
+  let unknown = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const type = typeof entry.type === "string" ? entry.type : "";
+    if (!TEXT_ENTRY_TYPES.has(type)) {
+      if (type && !IGNORED_ENTRY_TYPES.has(type)) {
+        unknown++;
+      }
+      continue;
+    }
+    if (typeof entry.content !== "string") {
+      continue;
+    }
+    const text = normalizeText(entry.content);
+    if (!text) {
+      continue;
+    }
+    segments.push({ role: type, text });
+  }
+  return { segments, unknown };
+}
+function segmentsFromMessages(messages) {
+  const segments = [];
+  for (const message of messages) {
+    if (!message || typeof message !== "object") {
+      continue;
+    }
+    const role = message.role === "assistant" ? "assistant" : message.role === "user" ? "user" : "";
+    if (!role) {
+      continue;
+    }
+    const raw = typeof message.content === "string" ? message.content : typeof message.text === "string" ? message.text : "";
+    const text = normalizeText(raw);
+    if (text) {
+      segments.push({ role, text });
+    }
+  }
+  return segments;
+}
+function segmentsFromHistory(history) {
+  const segments = [];
+  for (const item of history) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const text = normalizeText(item);
+    if (text) {
+      segments.push({ role: "user", text });
+    }
+  }
+  return segments;
+}
+function extractSegments(payload) {
+  const data = payload && typeof payload === "object" ? payload : {};
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const messages = Array.isArray(data.messages) ? data.messages : [];
+  const history = Array.isArray(data.messageHistory) ? data.messageHistory : [];
+  let segments = [];
+  let unknowns = 0;
+  if (entries.length > 0) {
+    const result = segmentsFromEntries(entries);
+    segments = result.segments;
+    unknowns = result.unknown;
+  } else if (history.length > 0) {
+    segments = segmentsFromHistory(history);
+  } else if (messages.length > 0) {
+    segments = segmentsFromMessages(messages);
+  }
+  const revision = Number(data.revision);
+  const updatedAt = Number(data.updatedAt);
+  return {
+    segments,
+    revision: Number.isFinite(revision) ? revision : 0,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+    unknowns
+  };
+}
+function createContentRepository(request, isAlive) {
+  return {
+    /**
+     * 读一个会话的正文。
+     *
+     * 返回 {ok: true, segments, revision, updatedAt} 或 {ok: false, code, msg}。
+     * 不改任何状态：缓存、去重、失效判断都在 content-index 里。
+     */
+    async fetch(id) {
+      if (typeof id !== "string" || !id) {
+        return { ok: false, code: 400, msg: "invalid id" };
+      }
+      if (typeof isAlive === "function" && !isAlive()) {
+        return { ok: false, code: -1, msg: "aborted" };
+      }
+      const result = await request(API + "/getSession", { id });
+      if (!result || result.ok !== true) {
+        return { ok: false, code: result && result.code || -1, msg: result && result.msg || "" };
+      }
+      const extracted = extractSegments(result.data);
+      return Object.assign({ ok: true }, extracted);
+    }
+  };
+}
+
+// src/search/query.js
+function foldText(value) {
+  return String(value === void 0 || value === null ? "" : value).replace(/\s+/g, " ").trim();
+}
+function normalizeQuery(value) {
+  return foldText(value).toLowerCase();
+}
+function titleScore(title, query) {
+  if (!query) {
+    return 0;
+  }
+  const text = foldText(title).toLowerCase();
+  if (!text) {
+    return 0;
+  }
+  if (text === query) {
+    return 400;
+  }
+  if (text.startsWith(query)) {
+    return 300;
+  }
+  if (text.includes(query)) {
+    return 200;
+  }
+  return 0;
+}
+function scanSegments(segments, query) {
+  const result = { hits: 0, first: null, roles: { user: 0, assistant: 0 } };
+  if (!query || !Array.isArray(segments)) {
+    return result;
+  }
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    if (!segment || typeof segment.text !== "string") {
+      continue;
+    }
+    const haystack = segment.text.toLowerCase();
+    let from = 0;
+    let found = haystack.indexOf(query, from);
+    while (found !== -1) {
+      result.hits++;
+      if (segment.role === "user" || segment.role === "assistant") {
+        result.roles[segment.role]++;
+      }
+      if (!result.first) {
+        result.first = { index, offset: found, role: segment.role };
+      }
+      from = found + query.length;
+      found = haystack.indexOf(query, from);
+      if (result.hits > 64) {
+        break;
+      }
+    }
+  }
+  return result;
+}
+function buildSnippet(segment, offset, queryLength) {
+  if (!segment || typeof segment.text !== "string" || !queryLength) {
+    return null;
+  }
+  const text = segment.text;
+  const start = Math.max(0, offset - CONTENT_SNIPPET_PAD);
+  const end = Math.min(text.length, offset + queryLength + CONTENT_SNIPPET_PAD);
+  return {
+    // 命中位置可能和前后文相邻，前缀里已含命中前的文字
+    prefix: text.slice(start, offset),
+    hit: text.slice(offset, offset + queryLength),
+    suffix: text.slice(offset + queryLength, end),
+    ellipsisStart: start > 0,
+    ellipsisEnd: end < text.length,
+    role: segment.role
+  };
+}
+function scoreCandidate(candidate, segments, query) {
+  const base = titleScore(candidate && candidate.title, query);
+  const scan = scanSegments(segments, query);
+  if (scan.hits === 0) {
+    return { score: base, match: null };
+  }
+  const bonus = Math.min(20, scan.hits * 5);
+  let snippet = null;
+  if (scan.first) {
+    const segment = segments[scan.first.index];
+    snippet = buildSnippet(segment, scan.first.offset, query.length);
+  }
+  return {
+    score: base + (base > 0 ? 0 : 100) + bonus,
+    match: {
+      snippet,
+      hits: scan.hits,
+      roles: scan.roles
+    }
+  };
+}
+function sortResults(results) {
+  return results.slice().sort((a, b) => {
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    const at = a.session && a.session.updatedAt || 0;
+    const bt = b.session && b.session.updatedAt || 0;
+    if (bt !== at) {
+      return bt - at;
+    }
+    const aid = a.session && a.session.id || "";
+    const bid = b.session && b.session.id || "";
+    return aid < bid ? -1 : aid > bid ? 1 : 0;
+  });
+}
+
+// src/search/content-index.js
+function charCount(segments) {
+  let total = 0;
+  for (const segment of segments) {
+    total += segment.text.length;
+  }
+  return total;
+}
+function createContentIndex(options) {
+  const repository = options.repository;
+  const storage = options.storage || null;
+  const persistSource = typeof options.persist === "function" ? options.persist : () => options.persist !== false;
+  const isAlive = typeof options.isAlive === "function" ? options.isAlive : () => true;
+  const warn = typeof options.warn === "function" ? options.warn : () => {
+  };
+  const scanLimitSource = typeof options.scanLimit === "function" ? options.scanLimit : () => options.scanLimit === void 0 ? CONTENT_SCAN_LIMIT : options.scanLimit;
+  const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : CONTENT_CONCURRENCY;
+  const batch = Number(options.batch) > 0 ? Number(options.batch) : CONTENT_BATCH;
+  const saveDelay = Number(options.saveDelay) >= 0 ? Number(options.saveDelay) : CONTENT_SAVE_DELAY;
+  function persisting() {
+    return !!storage && persistSource() && !disposed && isAlive();
+  }
+  function readable() {
+    return !!storage && !disposed && isAlive();
+  }
+  function currentScanLimit() {
+    return normalizeContentScanLimit(scanLimitSource());
+  }
+  const cache = /* @__PURE__ */ new Map();
+  const inflight = /* @__PURE__ */ new Map();
+  let cachedChars = 0;
+  let disposed = false;
+  const dirty = /* @__PURE__ */ new Set();
+  let saveTimer = 0;
+  function scheduleSave() {
+    if (!storage || dirty.size === 0) {
+      return;
+    }
+    if (saveTimer) {
+      return;
+    }
+    saveTimer = window.setTimeout(() => {
+      saveTimer = 0;
+      void flushSaves();
+    }, saveDelay);
+  }
+  async function flushSaves() {
+    if (!persisting() || dirty.size === 0) {
+      dirty.clear();
+      return;
+    }
+    const ids = Array.from(dirty);
+    dirty.clear();
+    for (const id of ids) {
+      const entry = cache.get(id);
+      if (!entry) {
+        continue;
+      }
+      if (!persisting()) {
+        return;
+      }
+      try {
+        await storage.upsert({
+          id,
+          updatedAt: entry.updatedAt,
+          revision: entry.loadedRevision,
+          segments: entry.segments
+        });
+      } catch (error) {
+        warn("content-index-save", "正文索引写盘失败：" + String(error && error.message || error).slice(0, 120));
+      }
+    }
+  }
+  function evict() {
+    while (cache.size > CONTENT_CACHE_SESSIONS || cachedChars > CONTENT_CACHE_CHARS) {
+      let oldestKey = "";
+      let oldestAt = Infinity;
+      for (const [key, entry2] of cache) {
+        if (entry2.lastUsed < oldestAt) {
+          oldestAt = entry2.lastUsed;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) {
+        return;
+      }
+      const entry = cache.get(oldestKey);
+      cachedChars -= entry.chars;
+      cache.delete(oldestKey);
+    }
+  }
+  function put(id, value) {
+    const existing = cache.get(id);
+    if (existing) {
+      cachedChars -= existing.chars;
+    }
+    const entry = Object.assign({}, value, { lastUsed: Date.now() });
+    cache.set(id, entry);
+    cachedChars += entry.chars;
+    evict();
+  }
+  async function loadFromDisk(id, updatedAt) {
+    if (!readable()) {
+      return null;
+    }
+    let record = null;
+    try {
+      record = await storage.getEntry(id);
+    } catch (error) {
+      warn("content-index-load", "正文索引读盘失败：" + String(error && error.message || error).slice(0, 120));
+      return null;
+    }
+    if (!record) {
+      return null;
+    }
+    if (disposed || !isAlive()) {
+      return null;
+    }
+    put(id, {
+      updatedAt: record.updatedAt || updatedAt || 0,
+      loadedRevision: record.revision || 0,
+      segments: record.segments,
+      chars: record.chars || 0
+    });
+    return record;
+  }
+  async function load(id, updatedAt) {
+    if (disposed || !isAlive()) {
+      return { ok: false, code: -1, aborted: true };
+    }
+    const hit = cache.get(id);
+    if (hit) {
+      hit.lastUsed = Date.now();
+      if (!updatedAt || hit.updatedAt === updatedAt) {
+        return { ok: true, segments: hit.segments, stale: false };
+      }
+      return { ok: true, segments: hit.segments, stale: true };
+    }
+    const pending = inflight.get(id);
+    if (pending) {
+      return pending;
+    }
+    let wantRefresh = false;
+    const promise = (async () => {
+      const fromDisk = await loadFromDisk(id, updatedAt);
+      if (disposed || !isAlive()) {
+        return { ok: false, code: -1, aborted: true };
+      }
+      if (fromDisk) {
+        const stale = !!updatedAt && fromDisk.updatedAt !== updatedAt;
+        if (!stale) {
+          return { ok: true, segments: fromDisk.segments, stale: false };
+        }
+        wantRefresh = true;
+        return { ok: true, segments: fromDisk.segments, stale: true };
+      }
+      const result = await fetchAndCache(id, updatedAt);
+      return result;
+    })();
+    inflight.set(id, promise);
+    try {
+      return await promise;
+    } finally {
+      inflight.delete(id);
+      if (wantRefresh && !disposed && isAlive()) {
+        void refreshFromRepository(id, updatedAt);
+      }
+    }
+  }
+  async function fetchAndCache(id, updatedAt) {
+    const result = await repository.fetch(id);
+    if (disposed || !isAlive()) {
+      return { ok: false, code: -1, aborted: true };
+    }
+    if (!result || result.ok !== true) {
+      return { ok: false, code: result && result.code || -1 };
+    }
+    if (result.unknowns > 0) {
+      warn("content-unknown-entry", String(result.unknowns) + " 个未知类型的条目已跳过");
+    }
+    put(id, {
+      updatedAt: result.updatedAt || updatedAt || 0,
+      loadedRevision: result.revision || 0,
+      segments: result.segments,
+      chars: charCount(result.segments)
+    });
+    dirty.add(id);
+    scheduleSave();
+    return { ok: true, segments: result.segments, stale: false };
+  }
+  async function refreshFromRepository(id, updatedAt) {
+    if (disposed || !isAlive() || inflight.has(id)) {
+      return;
+    }
+    const promise = fetchAndCache(id, updatedAt).catch(() => null);
+    inflight.set(id, promise);
+    try {
+      await promise;
+    } finally {
+      inflight.delete(id);
+    }
+  }
+  function reconcile(sessions, complete) {
+    const alive = /* @__PURE__ */ new Set();
+    for (const session of sessions) {
+      if (!session || typeof session.id !== "string") {
+        continue;
+      }
+      alive.add(session.id);
+      const entry = cache.get(session.id);
+      if (entry && session.updatedAt && entry.updatedAt !== session.updatedAt) {
+        entry.updatedAt = 0;
+      }
+    }
+    if (!complete) {
+      return;
+    }
+    for (const id of Array.from(cache.keys())) {
+      if (!alive.has(id)) {
+        cachedChars -= cache.get(id).chars;
+        cache.delete(id);
+      }
+    }
+    if (persisting()) {
+      void pruneDisk(alive);
+    }
+  }
+  async function pruneDisk(aliveIds) {
+    if (!persisting()) {
+      return;
+    }
+    let metas = [];
+    try {
+      metas = await storage.listMeta();
+    } catch (error) {
+      return;
+    }
+    for (const meta of metas) {
+      if (aliveIds.has(meta.id)) {
+        continue;
+      }
+      if (!persisting()) {
+        return;
+      }
+      try {
+        await storage.remove(meta.id);
+      } catch (error) {
+        warn("content-index-prune", "清理已删除会话的正文索引失败：" + String(error && error.message || error).slice(0, 120));
+      }
+    }
+  }
+  async function search(params) {
+    const candidates = Array.isArray(params.candidates) ? params.candidates : [];
+    const query = params.query || "";
+    const onBatch = typeof params.onBatch === "function" ? params.onBatch : () => {
+    };
+    const isCurrent = typeof params.isCurrent === "function" ? params.isCurrent : () => true;
+    const scanLimit = currentScanLimit();
+    const limited = candidates.length > scanLimit;
+    const targets = limited ? candidates.slice(0, scanLimit) : candidates;
+    const progress = { scanned: 0, total: targets.length, failed: 0, stale: 0, limited, limit: scanLimit, skipped: candidates.length - targets.length };
+    const results = [];
+    let index = 0;
+    while (index < targets.length) {
+      if (disposed || !isAlive() || !isCurrent()) {
+        break;
+      }
+      const batchItems = targets.slice(index, index + batch);
+      index += batchItems.length;
+      for (let start = 0; start < batchItems.length; start += concurrency) {
+        if (disposed || !isAlive() || !isCurrent()) {
+          break;
+        }
+        const slice = batchItems.slice(start, start + concurrency);
+        const settled = await Promise.all(slice.map(async (candidate) => {
+          const loaded = await load(candidate.id, candidate.updatedAt);
+          return { candidate, loaded };
+        }));
+        for (const { candidate, loaded } of settled) {
+          progress.scanned++;
+          if (!loaded.ok) {
+            progress.failed++;
+            continue;
+          }
+          if (loaded.stale) {
+            progress.stale++;
+          }
+          const scored = scoreCandidate(candidate, loaded.segments, query);
+          if (scored.score <= 0) {
+            continue;
+          }
+          results.push({
+            session: candidate,
+            score: scored.score,
+            match: scored.match,
+            stale: loaded.stale
+          });
+        }
+      }
+      if (!isCurrent()) {
+        break;
+      }
+      onBatch(sortResults(results), Object.assign({}, progress));
+    }
+    return { results: sortResults(results), progress };
+  }
+  function dispose() {
+    if (saveTimer) {
+      window.clearTimeout(saveTimer);
+      saveTimer = 0;
+    }
+    void flushSaves();
+    disposed = true;
+    cache.clear();
+    cachedChars = 0;
+    inflight.clear();
+    dirty.clear();
+  }
+  return {
+    search,
+    reconcile,
+    dispose,
+    /** 立刻把待写的正文落盘。测试与「立即保存」用。 */
+    flush: () => flushSaves(),
+    /** 设置里关掉持久化时调用：把已经攒着的写掉，之后不再写。 */
+    clearDisk: async () => {
+      if (!storage) {
+        return true;
+      }
+      dirty.clear();
+      if (saveTimer) {
+        window.clearTimeout(saveTimer);
+        saveTimer = 0;
+      }
+      return storage.clear();
+    },
+    /** 测试与诊断用：当前缓存了哪些会话。 */
+    keys: () => Array.from(cache.keys()),
+    stats: () => ({ sessions: cache.size, chars: cachedChars, inflight: inflight.size, disposed })
+  };
+}
+
+// src/state/content-index-storage.js
+var CONTENT_STORAGE_DIR = "agent-session-content-v1";
+var CONTENT_MANIFEST_NAME = CONTENT_STORAGE_DIR + "/manifest.json";
+function encodeEntryName(id) {
+  const raw = String(id || "");
+  let name = "";
+  for (const ch of raw) {
+    if (/[A-Za-z0-9_-]/.test(ch)) {
+      name += ch;
+    } else {
+      name += "_" + ch.codePointAt(0).toString(16).padStart(4, "0");
+    }
+  }
+  if (!name) {
+    return "_";
+  }
+  if (name.length > 120) {
+    let hash = 0;
+    for (let index = 0; index < name.length; index++) {
+      hash = hash * 31 + name.charCodeAt(index) >>> 0;
+    }
+    name = name.slice(0, 100) + "-" + hash.toString(16);
+  }
+  return name;
+}
+function entryPath(id) {
+  return CONTENT_STORAGE_DIR + "/" + encodeEntryName(id) + ".json";
+}
+function isPlainObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function sanitizeSegments(raw) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const segments = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) {
+      continue;
+    }
+    const text = typeof item.text === "string" ? item.text : "";
+    if (!text) {
+      continue;
+    }
+    segments.push({ role: item.role === "assistant" ? "assistant" : "user", text });
+  }
+  return segments;
+}
+function textChars(segments) {
+  let total = 0;
+  for (const segment of segments) {
+    total += segment.text.length;
+  }
+  return total;
+}
+function parseManifest(raw) {
+  const empty = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+  if (!isPlainObject(raw)) {
+    return empty;
+  }
+  if (raw.parserVersion !== CONTENT_PARSER_VERSION) {
+    return empty;
+  }
+  const entries = [];
+  let chars = 0;
+  const list = Array.isArray(raw.entries) ? raw.entries : [];
+  for (const item of list) {
+    if (!isPlainObject(item)) {
+      continue;
+    }
+    const id = typeof item.id === "string" ? item.id : "";
+    if (!id) {
+      continue;
+    }
+    const charCount2 = Number(item.chars);
+    const entry = {
+      id,
+      updatedAt: Number(item.updatedAt) || 0,
+      revision: Number(item.revision) || 0,
+      chars: Number.isFinite(charCount2) && charCount2 > 0 ? charCount2 : 0,
+      segments: Number(item.segments) || 0,
+      lastUsed: Number(item.lastUsed) || 0
+    };
+    chars += entry.chars;
+    entries.push(entry);
+  }
+  return { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars };
+}
+function createContentIndexStorage(options) {
+  const plugin = options.plugin;
+  const isAlive = typeof options.isAlive === "function" ? options.isAlive : () => true;
+  const warn = typeof options.warn === "function" ? options.warn : () => {
+  };
+  const budgetChars = Number(options.budgetChars) > 0 ? Number(options.budgetChars) : 0;
+  const budgetEntries = Number(options.budgetEntries) > 0 ? Number(options.budgetEntries) : 0;
+  let manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+  let manifestLoaded = false;
+  const writeChain = /* @__PURE__ */ new Map();
+  let disposed = false;
+  async function readManifest() {
+    if (manifestLoaded) {
+      return manifest;
+    }
+    manifestLoaded = true;
+    try {
+      const raw = await plugin.loadData(CONTENT_MANIFEST_NAME);
+      manifest = parseManifest(raw);
+    } catch (error) {
+      manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+    }
+    return manifest;
+  }
+  function findMeta(id) {
+    return manifest.entries.find((item) => item.id === id) || null;
+  }
+  function dropMeta(id) {
+    const index = manifest.entries.findIndex((item) => item.id === id);
+    if (index < 0) {
+      return false;
+    }
+    manifest.chars -= manifest.entries[index].chars;
+    if (manifest.chars < 0) {
+      manifest.chars = 0;
+    }
+    manifest.entries.splice(index, 1);
+    return true;
+  }
+  async function trim() {
+    if (!budgetEntries && !budgetChars) {
+      return;
+    }
+    const sorted = manifest.entries.slice().sort((left, right) => left.lastUsed - right.lastUsed);
+    while (sorted.length > 0) {
+      const overEntries = budgetEntries > 0 && manifest.entries.length > budgetEntries;
+      const overChars = budgetChars > 0 && manifest.chars > budgetChars;
+      if (!overEntries && !overChars) {
+        return;
+      }
+      const victim = sorted.shift();
+      await removeEntry(victim.id);
+    }
+  }
+  async function writeManifest() {
+    try {
+      await plugin.saveData(CONTENT_MANIFEST_NAME, {
+        schemaVersion: 1,
+        parserVersion: CONTENT_PARSER_VERSION,
+        chars: manifest.chars,
+        entries: manifest.entries
+      });
+      return true;
+    } catch (error) {
+      warn("content-index-write", "写入正文索引清单失败：" + String(error && error.message || error).slice(0, 120));
+      return false;
+    }
+  }
+  function discard(id) {
+    if (dropMeta(id)) {
+      void writeManifest();
+    }
+  }
+  async function getEntry(id) {
+    if (disposed || !isAlive() || !id) {
+      return null;
+    }
+    const loaded = await readManifest();
+    const meta = loaded.entries.find((item) => item.id === id);
+    if (!meta) {
+      return null;
+    }
+    let raw = null;
+    try {
+      raw = await plugin.loadData(entryPath(id));
+    } catch (error) {
+      discard(id);
+      return null;
+    }
+    if (!isPlainObject(raw) || raw.parserVersion !== CONTENT_PARSER_VERSION) {
+      discard(id);
+      return null;
+    }
+    const segments = sanitizeSegments(raw.segments);
+    if (segments.length === 0) {
+      discard(id);
+      return null;
+    }
+    return {
+      id,
+      updatedAt: Number(raw.updatedAt) || 0,
+      revision: Number(raw.revision) || 0,
+      segments,
+      chars: textChars(segments)
+    };
+  }
+  function upsert(entry) {
+    if (disposed || !isAlive() || !entry || !entry.id) {
+      return Promise.resolve(false);
+    }
+    const id = entry.id;
+    const previous = writeChain.get(id) || Promise.resolve(true);
+    const task = previous.then(async () => {
+      if (disposed || !isAlive()) {
+        return false;
+      }
+      const loaded = await readManifest();
+      const segments = sanitizeSegments(entry.segments);
+      if (segments.length === 0) {
+        return false;
+      }
+      const chars = textChars(segments);
+      const ok = await (async () => {
+        try {
+          await plugin.saveData(entryPath(id), {
+            schemaVersion: 1,
+            parserVersion: CONTENT_PARSER_VERSION,
+            id,
+            updatedAt: Number(entry.updatedAt) || 0,
+            revision: Number(entry.revision) || 0,
+            chars,
+            segments
+          });
+          return true;
+        } catch (error) {
+          warn("content-index-write", "写入正文索引条目失败：" + String(error && error.message || error).slice(0, 120));
+          return false;
+        }
+      })();
+      if (!ok) {
+        return false;
+      }
+      dropMeta(id);
+      loaded.entries.push({
+        id,
+        updatedAt: Number(entry.updatedAt) || 0,
+        revision: Number(entry.revision) || 0,
+        chars,
+        segments: segments.length,
+        lastUsed: Date.now()
+      });
+      loaded.chars += chars;
+      await writeManifest();
+      await trim();
+      return true;
+    });
+    writeChain.set(id, task.catch(() => false));
+    task.catch(() => false).then(() => {
+      if (writeChain.get(id) === task) {
+        writeChain.delete(id);
+      }
+    });
+    return task;
+  }
+  async function removeEntry(id) {
+    if (!id) {
+      return false;
+    }
+    const loaded = await readManifest();
+    const existed = dropMeta(id);
+    try {
+      await plugin.removeData(entryPath(id));
+    } catch (error) {
+    }
+    if (existed) {
+      await writeManifest();
+    }
+    return existed;
+  }
+  async function clear() {
+    if (disposed) {
+      return true;
+    }
+    const loaded = await readManifest();
+    const ids = loaded.entries.map((item) => item.id);
+    for (const id of ids) {
+      try {
+        await plugin.removeData(entryPath(id));
+      } catch (error) {
+      }
+    }
+    manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+    try {
+      await plugin.removeData(CONTENT_MANIFEST_NAME);
+    } catch (error) {
+    }
+    manifestLoaded = true;
+    return true;
+  }
+  async function listMeta() {
+    const loaded = await readManifest();
+    return loaded.entries.slice();
+  }
+  function dispose() {
+    disposed = true;
+    writeChain.clear();
+  }
+  return {
+    getEntry,
+    upsert,
+    remove: removeEntry,
+    clear,
+    listMeta,
+    dispose,
+    /** 测试与诊断用。 */
+    stats: () => ({ entries: manifest.entries.length, chars: manifest.chars, loaded: manifestLoaded })
+  };
 }
 
 // src/native/agent-panel-adapter.js
@@ -1189,6 +2092,7 @@ var SessionStore = class {
     this.activeId = "";
     this.lastKnownSessionId = "";
     this.pendingSwitchId = "";
+    this.pendingSwitchAt = 0;
     this.unread = /* @__PURE__ */ new Map();
     this.completed = [];
     this.lastFetch = {
@@ -1281,6 +2185,7 @@ var SessionStore = class {
     this.lastKnownSessionId = id;
     if (this.pendingSwitchId === id) {
       this.pendingSwitchId = "";
+      this.pendingSwitchAt = 0;
     }
     this.unread.delete(id);
     return changed;
@@ -1290,6 +2195,22 @@ var SessionStore = class {
    */
   requestSwitch(id) {
     this.pendingSwitchId = id || "";
+    this.pendingSwitchAt = this.pendingSwitchId ? Date.now() : 0;
+  }
+  /**
+   * 放弃一次迟迟没被确认的切换请求。
+   *
+   * 原生切换失败（busy 拦下、网络异常）时插件拿不到任何回调，pending 会一直挂着，
+   * 表现为那个页签一直是半透明的「正在切换」。轮询发现请求已经过期就调它收掉。
+   * 返回是否真的清掉了一个请求。
+   */
+  cancelSwitch() {
+    if (!this.pendingSwitchId) {
+      return false;
+    }
+    this.pendingSwitchId = "";
+    this.pendingSwitchAt = 0;
+    return true;
   }
   /**
    * 取走「本次运行中刚刚完成」的会话（用于可选完成提醒）。
@@ -1302,6 +2223,7 @@ var SessionStore = class {
   }
   clearPending() {
     this.pendingSwitchId = "";
+    this.pendingSwitchAt = 0;
   }
   markRead(id) {
     if (!id) {
@@ -1372,6 +2294,7 @@ function sanitizeSettings(raw) {
       settings[key] = raw[key];
     }
   }
+  settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
   return settings;
 }
 function parseState(raw) {
@@ -1380,6 +2303,7 @@ function parseState(raw) {
     settings: Object.assign({}, DEFAULT_SETTINGS),
     pins: [],
     openTabs: [],
+    activeTabId: "",
     initialized: false,
     unread: {}
   };
@@ -1392,6 +2316,9 @@ function parseState(raw) {
     settings: sanitizeSettings(raw.settings),
     pins: sanitizeIds(raw.pins),
     openTabs: sanitizeIds(raw.openTabs),
+    // 上次退出时停在哪个页签。重启后用它决定先恢复到哪一个，
+    // 没有这个字段（老版本写的盘）就退回 openTabs[0]。
+    activeTabId: typeof raw.activeTabId === "string" ? raw.activeTabId.trim() : "",
     // v1 里 initialized 从来没被写进磁盘，靠「openTabs 存在」推断。
     initialized: typeof raw.initialized === "boolean" ? raw.initialized : Array.isArray(raw.openTabs) ? true : false,
     unread: {}
@@ -1425,12 +2352,55 @@ function createStorage(plugin) {
         settings: snapshot.settings,
         pins: snapshot.pins,
         openTabs: snapshot.openTabs,
+        activeTabId: snapshot.activeTabId || "",
         initialized: !!snapshot.initialized,
         unread: snapshot.unread || {}
       };
       return plugin.saveData(STORAGE_NAME, payload);
     }
   };
+}
+
+// src/state/restore.js
+function pickRestoreTarget(options) {
+  const opts = options || {};
+  const available = new Set(Array.isArray(opts.available) ? opts.available : []);
+  const tabs = (Array.isArray(opts.openTabs) ? opts.openTabs : []).map((id) => String(id || "")).filter((id) => id && available.has(id));
+  if (tabs.length === 0) {
+    return "";
+  }
+  const currentId = String(opts.currentId || "");
+  const remembered = String(opts.activeTabId || "");
+  if (currentId && available.has(currentId)) {
+    return "";
+  }
+  return remembered && tabs.includes(remembered) ? remembered : tabs[0];
+}
+function shouldRestore(options) {
+  const opts = options || {};
+  if (opts.done || opts.busy || opts.pending) {
+    return false;
+  }
+  if (!opts.hasInstance) {
+    return false;
+  }
+  if (!Array.isArray(opts.openTabs) || opts.openTabs.length === 0) {
+    return false;
+  }
+  if (!Array.isArray(opts.available) || opts.available.length === 0) {
+    return false;
+  }
+  return pickRestoreTarget(opts) !== "";
+}
+var RESTORE_MAX_ATTEMPTS = 3;
+function createRestoreState() {
+  return { done: false, busy: false, attempts: 0 };
+}
+function restoreStateOf(plugin) {
+  if (!plugin.restoreState) {
+    plugin.restoreState = createRestoreState();
+  }
+  return plugin.restoreState;
 }
 
 // src/ui/tab-bar.js
@@ -1589,7 +2559,7 @@ var TabBar = class {
     if (!this.failStreak) {
       return base;
     }
-    const steps = [15, 30, 60];
+    const steps = POLL_BACKOFF_STEPS;
     const step = steps[Math.min(this.failStreak, steps.length) - 1] * 1e3;
     return Math.max(base, step);
   }
@@ -1696,6 +2666,7 @@ var TabBar = class {
         this.resolveActive();
         this.render(false);
         this.ctx.onSynced();
+        this.maybeRestore();
       }
       return {
         status,
@@ -1800,7 +2771,86 @@ var TabBar = class {
       this.plugin.openTab(next);
     }
     this.store.commitActive(next);
+    this.dropStaleSwitch(next);
     return changed;
+  }
+  /**
+   * 重启后把页签对应的会话恢复出来。
+   *
+   * 为什么必须主动做：思源重启后面板 initSessions() 会新建一个空会话，
+   * 原生不会回到上次的会话；而 detectActiveId() 认不出这个空会话（它不在会话列表里），
+   * resolveActive() 因此直接返回，没人发切换，页签就一直空着等用户手点。
+   *
+   * 状态放在 plugin 上而不是这里，因为标签栏会随面板重建；
+   * 「整个插件生命周期只恢复一次」必须跨重建成立，否则用户手动切走后又被拽回来。
+   */
+  maybeRestore() {
+    if (this.destroyed) {
+      return false;
+    }
+    const state = restoreStateOf(this.plugin);
+    if (state.done || state.busy) {
+      return false;
+    }
+    const openTabs = this.plugin.state.openTabs;
+    const available = this.store.sessions.map((session) => session.id);
+    const options = {
+      openTabs,
+      available,
+      activeTabId: this.plugin.state.activeTabId,
+      currentId: this.store.activeId,
+      pending: !!this.store.pendingSwitchId,
+      hasInstance: !!this.ctx.adapter.findInstance()
+    };
+    const target = pickRestoreTarget(options);
+    if (!target || !shouldRestore(options)) {
+      return false;
+    }
+    if (state.attempts >= RESTORE_MAX_ATTEMPTS) {
+      state.done = true;
+      this.ctx.warn("restore-giveup", "试了 " + RESTORE_MAX_ATTEMPTS + " 次都没能回到页签对应的会话，等用户手动切换");
+      return false;
+    }
+    state.attempts += 1;
+    state.busy = true;
+    void this.ctx.switchTo(target).then((ok) => {
+      state.busy = false;
+      if (this.destroyed) {
+        return;
+      }
+      if (ok) {
+        state.done = true;
+        state.attempts = 0;
+        this.ctx.clearWarn("restore-giveup");
+      }
+    }).catch(() => {
+      state.busy = false;
+    });
+    return true;
+  }
+  /**
+   * 收掉迟迟没被确认的切换请求。
+   *
+   * 用户点了会话、插件记下 pending，然后原生那边失败了（busy 拦下、网络异常），
+   * 插件收不到任何通知，页签就会一直挂着半透明的「正在切换」。
+   * 这里用轮询兜底：已经过了一个轮询周期，而原生读到的当前会话还不是它，就认定失败。
+   * 时长取 pollMillis()，因为轮询间隔本身是用户可配的（5～60 秒）。
+   */
+  dropStaleSwitch(currentId) {
+    const store = this.store;
+    const pending = store.pendingSwitchId;
+    if (!pending || !store.pendingSwitchAt) {
+      return false;
+    }
+    if (pending === currentId) {
+      return false;
+    }
+    if (Date.now() - store.pendingSwitchAt < this.pollMillis()) {
+      return false;
+    }
+    store.cancelSwitch();
+    this.render(false);
+    return true;
   }
   /* ---------- 页签集合 ---------- */
   isPinnedTab(session) {
@@ -1922,7 +2972,11 @@ var TabBar = class {
       }
     }
     while (this.scroller.children.length > children.length) {
-      this.scroller.removeChild(this.scroller.lastElementChild);
+      const last = this.scroller.lastElementChild;
+      if (!last) {
+        break;
+      }
+      this.scroller.removeChild(last);
     }
     this.scroller.scrollLeft = scrollLeft;
     this.updateScrollState();
@@ -2287,6 +3341,7 @@ var TabBar = class {
     if (!id) {
       return;
     }
+    this.plugin.markRestored();
     this.store.requestSwitch(id);
     this.plugin.openTab(id);
     this.store.markRead(id);
@@ -2332,6 +3387,16 @@ function formatTime(value) {
   const pad = (num) => num < 10 ? "0" + num : String(num);
   return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
+function matchSnippetHtml(match, L) {
+  if (!match || !match.snippet) {
+    return "";
+  }
+  const snippet = match.snippet;
+  const roleLabel = snippet.role === "assistant" ? L.contentRoleAssistant : L.contentRoleUser;
+  const head = snippet.ellipsisStart ? "…" : "";
+  const tail = snippet.ellipsisEnd ? "…" : "";
+  return '<span class="agent-tabs-picker__snippet"><b>' + escapeHtml(roleLabel) + "</b><span>" + head + escapeHtml(snippet.prefix) + "<mark>" + escapeHtml(snippet.hit) + "</mark>" + escapeHtml(snippet.suffix) + tail + "</span></span>";
+}
 function pickerItemHtml(options) {
   const session = options.session;
   const L = options.L;
@@ -2354,7 +3419,10 @@ function pickerItemHtml(options) {
   if (time) {
     meta.push('<span class="agent-tabs-picker__time">' + escapeHtml(time) + "</span>");
   }
-  return '<div class="agent-tabs-picker__item' + (options.index === options.activeIndex ? " is-active" : "") + '" role="option" aria-selected="' + (options.index === options.activeIndex) + '" data-id="' + escapeHtml(session.id) + '" data-index="' + options.index + '"><span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" + (meta.length > 0 ? '<span class="agent-tabs-picker__meta">' + meta.join("") + "</span>" : "") + "</div>";
+  if (options.stale && options.match) {
+    meta.push('<span class="agent-tabs-picker__stale">' + escapeHtml(L.contentStale) + "</span>");
+  }
+  return '<div class="agent-tabs-picker__item' + (options.index === options.activeIndex ? " is-active" : "") + '" role="option" aria-selected="' + (options.index === options.activeIndex) + '" data-id="' + escapeHtml(session.id) + '" data-index="' + options.index + '"><span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" + (meta.length > 0 ? '<span class="agent-tabs-picker__meta">' + meta.join("") + "</span>" : "") + matchSnippetHtml(options.match, L) + "</div>";
 }
 
 // src/ui/session-picker.js
@@ -2362,12 +3430,18 @@ var FILTERS = ["all", "running", "unread"];
 function openSessionPicker(context) {
   const L = context.plugin.L;
   const store = context.store;
+  const contentIndex = context.contentIndex || null;
   let filter = "all";
   let activeIndex = 0;
   let visible = [];
   let debounceTimer = 0;
   let notice = null;
   let busy = "";
+  let results = [];
+  let query = "";
+  let scanning = false;
+  let progress = null;
+  let queryToken = 0;
   const dialog = new import_siyuan.Dialog({
     title: L.pickerTitle,
     width: pickerDialogWidth(),
@@ -2401,12 +3475,31 @@ function openSessionPicker(context) {
     }
     return (session.title || "").toLowerCase().includes(keyword);
   }
+  function candidates() {
+    return store.sessions.filter((session) => matches(session, ""));
+  }
+  function titleResults(keyword) {
+    const all = candidates();
+    if (!keyword) {
+      return all.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map((session) => ({ session, score: 0, match: null, stale: false }));
+    }
+    const scored = [];
+    for (const session of all) {
+      const scoredItem = scoreCandidate(session, null, keyword);
+      if (scoredItem.score > 0) {
+        scored.push({ session, score: scoredItem.score, match: null, stale: false });
+      }
+    }
+    return sortResults(scored);
+  }
   function compute() {
-    const keyword = (input.value || "").trim().toLowerCase();
-    const all = store.sessions.filter((session) => matches(session, keyword));
-    all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    visible = all.slice(0, PICKER_RENDER_LIMIT);
-    return all.length;
+    visible = results.slice(0, PICKER_RENDER_LIMIT);
+    return results.length;
+  }
+  function resetToTitle(keyword) {
+    query = keyword;
+    results = titleResults(keyword);
+    activeIndex = 0;
   }
   function noticeText(total) {
     if (!notice) {
@@ -2452,6 +3545,105 @@ function openSessionPicker(context) {
       btn.disabled = disabled;
     });
   }
+  function scanStatusText() {
+    if (!progress) {
+      return "";
+    }
+    const parts = [];
+    if (scanning) {
+      parts.push(L.contentScanning.replace("${done}", String(progress.scanned)).replace("${total}", String(progress.total)));
+    }
+    if (progress.failed > 0) {
+      parts.push(L.contentScanFailed.replace("${count}", String(progress.failed)));
+    }
+    if (progress.limited && progress.skipped > 0) {
+      parts.push(L.contentScanLimited.replace("${limit}", String(progress.limit || progress.total)).replace("${count}", String(progress.skipped)));
+    }
+    if (progress.stale > 0) {
+      parts.push(L.contentScanStale.replace("${count}", String(progress.stale)));
+    }
+    return parts.join(" · ");
+  }
+  function startContentSearch(keyword) {
+    if (!contentIndex || !keyword) {
+      return;
+    }
+    queryToken++;
+    const token = queryToken;
+    const base = titleResults(keyword);
+    results = base;
+    scanning = true;
+    progress = null;
+    render();
+    void contentIndex.search({
+      candidates: candidates(),
+      query: keyword,
+      isCurrent: () => token === queryToken,
+      onBatch: (hits, snapshot) => {
+        if (token !== queryToken || !alive()) {
+          return;
+        }
+        const merged = base.slice();
+        const byId = /* @__PURE__ */ new Map();
+        for (const entry of merged) {
+          byId.set(entry.session.id, entry);
+        }
+        for (const hit of hits) {
+          const existing = byId.get(hit.session.id);
+          if (!existing) {
+            merged.push(hit);
+            continue;
+          }
+          if (hit.score > existing.score) {
+            const at = merged.indexOf(existing);
+            merged[at] = hit;
+          }
+        }
+        results = sortResults(merged);
+        progress = snapshot;
+        const currentId = visible[activeIndex] ? visible[activeIndex].session.id : "";
+        compute();
+        const back = visible.findIndex((entry) => entry.session.id === currentId);
+        if (back >= 0) {
+          activeIndex = back;
+        }
+        render();
+      }
+    }).then((final) => {
+      if (token !== queryToken || !alive()) {
+        return;
+      }
+      scanning = false;
+      progress = final.progress;
+      results = final.results;
+      render();
+    }).catch((error) => {
+      if (token !== queryToken || !alive()) {
+        return;
+      }
+      scanning = false;
+      context.plugin.warn("picker-content", "正文搜索失败：" + String(error && error.message || error).slice(0, 160));
+      render();
+    });
+  }
+  function scheduleSearch() {
+    window.clearTimeout(debounceTimer);
+    debounceTimer = window.setTimeout(() => {
+      const keyword = normalizeQuery(input.value || "");
+      resetToTitle(keyword);
+      scanning = false;
+      progress = null;
+      queryToken++;
+      render();
+      if (keyword.length >= CONTENT_MIN_QUERY) {
+        debounceTimer = window.setTimeout(() => {
+          if (normalizeQuery(input.value || "") === keyword) {
+            startContentSearch(keyword);
+          }
+        }, CONTENT_DEBOUNCE - PICKER_DEBOUNCE);
+      }
+    }, PICKER_DEBOUNCE);
+  }
   function render() {
     const total = compute();
     if (activeIndex >= visible.length) {
@@ -2463,7 +3655,7 @@ function openSessionPicker(context) {
       parts.push(escapeHtml(text));
     }
     if (total === 0) {
-      parts.push(escapeHtml(L.pickerEmpty));
+      parts.push(escapeHtml(scanning ? L.contentSearching : L.pickerEmpty));
     } else {
       parts.push(escapeHtml(L.pickerTotal.replace("${count}", String(total))));
       if (total > visible.length) {
@@ -2473,6 +3665,10 @@ function openSessionPicker(context) {
         parts.push(escapeHtml(L.pickerIncomplete));
       }
     }
+    const scanText = scanStatusText();
+    if (scanText) {
+      parts.push(escapeHtml(scanText));
+    }
     status.textContent = "";
     for (let index = 0; index < parts.length; index++) {
       if (index > 0) {
@@ -2481,17 +3677,19 @@ function openSessionPicker(context) {
       status.insertAdjacentHTML("beforeend", parts[index]);
     }
     if (visible.length === 0) {
-      list.innerHTML = '<div class="agent-tabs-picker__empty">' + escapeHtml(L.pickerEmpty) + "</div>";
+      list.innerHTML = '<div class="agent-tabs-picker__empty">' + escapeHtml(scanning ? L.contentSearching : L.pickerEmpty) + "</div>";
       return;
     }
-    list.innerHTML = visible.map((session, index) => pickerItemHtml({
-      session,
+    list.innerHTML = visible.map((entry, index) => pickerItemHtml({
+      session: entry.session,
       L,
       index,
       activeIndex,
-      running: session.agentRunning,
-      unread: store.isUnread(session.id),
-      pinned: context.plugin.isPinned(session.id) || session.pinnedAt > 0
+      running: entry.session.agentRunning,
+      unread: store.isUnread(entry.session.id),
+      pinned: context.plugin.isPinned(entry.session.id) || entry.session.pinnedAt > 0,
+      match: entry.match,
+      stale: entry.stale
     })).join("");
     const active = list.querySelector(".agent-tabs-picker__item.is-active");
     if (active && typeof active.scrollIntoView === "function") {
@@ -2499,15 +3697,20 @@ function openSessionPicker(context) {
     }
   }
   function choose(index) {
-    const session = visible[index];
-    if (!session) {
+    const entry = visible[index];
+    if (!entry) {
       return;
     }
+    const session = entry.session;
     context.plugin.openTab(session.id);
     store.markRead(session.id);
     context.plugin.queueSave(true);
-    void context.switchTo(session.id);
+    const keyword = entry.match && entry.match.snippet ? query : "";
+    const switching = context.switchTo(session.id);
     dialog.destroy();
+    if (keyword && typeof context.openFind === "function") {
+      context.openFind({ sessionId: session.id, keyword, after: switching });
+    }
   }
   function moveFocus(delta) {
     if (visible.length === 0) {
@@ -2543,7 +3746,15 @@ function openSessionPicker(context) {
       notice = { kind: "failed" };
     }
     setActionsDisabled(false);
+    if (contentIndex && typeof contentIndex.reconcile === "function") {
+      contentIndex.reconcile(store.sessions, state === "complete");
+    }
+    const keyword = normalizeQuery(input.value || "");
+    resetToTitle(keyword);
     render();
+    if (keyword.length >= CONTENT_MIN_QUERY) {
+      startContentSearch(keyword);
+    }
   }
   async function runManager() {
     if (busy) {
@@ -2580,11 +3791,7 @@ function openSessionPicker(context) {
     render();
   }
   input.addEventListener("input", () => {
-    window.clearTimeout(debounceTimer);
-    debounceTimer = window.setTimeout(() => {
-      activeIndex = 0;
-      render();
-    }, PICKER_DEBOUNCE);
+    scheduleSearch();
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown") {
@@ -2619,7 +3826,15 @@ function openSessionPicker(context) {
         btn.setAttribute("aria-selected", String(btn === filterBtn));
       });
       activeIndex = 0;
+      queryToken++;
+      const keyword = normalizeQuery(input.value || "");
+      resetToTitle(keyword);
+      scanning = false;
+      progress = null;
       render();
+      if (keyword.length >= CONTENT_MIN_QUERY) {
+        startContentSearch(keyword);
+      }
       return;
     }
     const actionBtn = target.closest("[data-action]");
@@ -2651,14 +3866,663 @@ function openSessionPicker(context) {
       dialog.destroy();
     }
   });
+  resetToTitle("");
   render();
+  if (contentIndex && typeof contentIndex.reconcile === "function") {
+    contentIndex.reconcile(store.sessions, store.lastFetch && store.lastFetch.complete === true);
+  }
   window.setTimeout(() => {
     if (input.isConnected) {
       input.focus();
       input.select();
     }
   }, 30);
+  const originalDestroy = dialog.destroy.bind(dialog);
+  dialog.destroy = () => {
+    queryToken++;
+    window.clearTimeout(debounceTimer);
+    scanning = false;
+    return originalDestroy();
+  };
   return dialog;
+}
+
+// src/ui/find-match.js
+var SKIP_TAGS = /* @__PURE__ */ new Set(["SCRIPT", "STYLE", "TEXTAREA", "INPUT", "BUTTON", "SELECT"]);
+var THINKING_CLASS = "agent-chat__msg--thinking";
+function inThinkingBlock(element) {
+  let node = element;
+  while (node) {
+    const classList = node.classList;
+    if (classList && typeof classList.contains === "function" && classList.contains(THINKING_CLASS)) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+function collectTextNodes(root) {
+  const nodes = [];
+  if (!root || typeof root.querySelectorAll !== "function") {
+    return nodes;
+  }
+  const walker = (node) => {
+    const children = node.childNodes || [];
+    for (const child of children) {
+      if (child.nodeType === 3) {
+        const text = child.textContent || "";
+        if (text.trim()) {
+          nodes.push(child);
+        }
+        continue;
+      }
+      if (child.nodeType !== 1) {
+        continue;
+      }
+      const tag = String(child.tagName || "").toUpperCase();
+      if (SKIP_TAGS.has(tag)) {
+        continue;
+      }
+      if (child.getAttribute && child.getAttribute("aria-hidden") === "true") {
+        continue;
+      }
+      walk(child);
+    }
+  };
+  const walk = (element) => {
+    if (!element) {
+      return;
+    }
+    if (inThinkingBlock(element)) {
+      return;
+    }
+    const style = element.style || {};
+    if (style.display === "none" || style.visibility === "hidden") {
+      return;
+    }
+    walker(element);
+  };
+  walk(root);
+  return nodes;
+}
+function findAllMatches(root, query, options) {
+  const keyword = String(query || "");
+  if (!keyword) {
+    return [];
+  }
+  const caseSensitive = !!(options && options.caseSensitive);
+  const wholeWord = !!(options && options.wholeWord);
+  const needle = caseSensitive ? keyword : keyword.toLowerCase();
+  const matches = [];
+  const nodes = collectTextNodes(root);
+  for (const node of nodes) {
+    const text = node.textContent || "";
+    const haystack = caseSensitive ? text : text.toLowerCase();
+    let from = 0;
+    while (from <= haystack.length) {
+      const at = haystack.indexOf(needle, from);
+      if (at < 0) {
+        break;
+      }
+      const end = at + needle.length;
+      if (wholeWord && !isWordBoundary(haystack, at, end)) {
+        from = at + 1;
+        continue;
+      }
+      matches.push({
+        node,
+        offset: at,
+        length: needle.length,
+        text: text.slice(at, end),
+        // 整段原文，做摘录用：命中包进 <mark> 之后节点会被切碎，
+        // 再去读 textContent 只能读到前半截。
+        nodeText: text,
+        // 序号在最后统一补，这里先占位。
+        index: matches.length
+      });
+      from = end;
+    }
+  }
+  return matches;
+}
+function isWordBoundary(text, start, end) {
+  const isWord = (char) => /[A-Za-z0-9_]/.test(char);
+  const before = start > 0 ? text[start - 1] : "";
+  const after = end < text.length ? text[end] : "";
+  return !isWord(before) && !isWord(after);
+}
+function messageElementOf(match) {
+  let node = match && match.node ? match.node.parentElement : null;
+  while (node) {
+    if (node.classList && node.classList.contains("agent-chat__msg")) {
+      return node;
+    }
+    node = node.parentElement;
+  }
+  return null;
+}
+function matchCounterText(current, total) {
+  if (!total || total < 1) {
+    return "0/0";
+  }
+  const index = Math.min(Math.max(current, 1), total);
+  return index + "/" + total;
+}
+function nextMatchIndex(current, total, delta) {
+  if (!total || total < 1) {
+    return 0;
+  }
+  const step = delta >= 0 ? 1 : -1;
+  if (!current || current < 1) {
+    return step > 0 ? 1 : total;
+  }
+  const base = Math.min(current, total);
+  return ((base - 1 + step) % total + total) % total + 1;
+}
+
+// src/ui/find-mark.js
+var MARK_ATTR = "data-find-mark";
+var MARK_CURRENT_CLASS = "is-current";
+function ownerDocumentOf(node) {
+  let cursor = node;
+  while (cursor) {
+    if (cursor.ownerDocument && typeof cursor.ownerDocument.createElement === "function") {
+      return cursor.ownerDocument;
+    }
+    if (cursor.nodeType === 9 && typeof cursor.createElement === "function") {
+      return cursor;
+    }
+    cursor = cursor.parentElement;
+  }
+  return typeof document === "undefined" ? null : document;
+}
+function wrapOne(match, current, index) {
+  const node = match.node;
+  if (!node || !node.parentElement) {
+    return null;
+  }
+  const parent = node.parentElement;
+  const text = String(node.textContent || "");
+  const start = match.offset;
+  const end = start + match.length;
+  if (start < 0 || end > text.length || end <= start) {
+    return null;
+  }
+  let target = node;
+  if (start > 0) {
+    target = node.splitText(start);
+  }
+  const tailLength = String(target.textContent || "").length - match.length;
+  if (tailLength > 0) {
+    target.splitText(match.length);
+  }
+  const doc = ownerDocumentOf(parent) || ownerDocumentOf(node);
+  if (!doc || typeof doc.createElement !== "function") {
+    return null;
+  }
+  const mark = doc.createElement("mark");
+  mark.className = "agent-tabs-find__mark" + (index === current ? " " + MARK_CURRENT_CLASS : "");
+  mark.setAttribute(MARK_ATTR, String(index));
+  parent.replaceChild(mark, target);
+  mark.appendChild(target);
+  return mark;
+}
+function markMatches(matches, current) {
+  const wrapped = [];
+  for (let index = matches.length - 1; index >= 0; index--) {
+    const mark = wrapOne(matches[index], current, index);
+    if (!mark) {
+      continue;
+    }
+    matches[index].mark = mark;
+    wrapped[index] = mark;
+  }
+  return wrapped;
+}
+function setCurrentMark(marks, current) {
+  if (!marks || marks.length === 0) {
+    return;
+  }
+  for (let index = 0; index < marks.length; index++) {
+    const mark = marks[index];
+    if (!mark || !mark.classList) {
+      continue;
+    }
+    mark.classList.toggle(MARK_CURRENT_CLASS, index === current);
+  }
+}
+function mergeTextNodes(parent) {
+  if (!parent) {
+    return;
+  }
+  const children = Array.from(parent.childNodes || []);
+  let previous = null;
+  for (const child of children) {
+    if (child.nodeType === 3 && previous && previous.nodeType === 3) {
+      previous.textContent = String(previous.textContent || "") + String(child.textContent || "");
+      parent.removeChild(child);
+      continue;
+    }
+    previous = child;
+  }
+}
+function clearMarks(marks) {
+  if (!marks || marks.length === 0) {
+    return;
+  }
+  const parents = /* @__PURE__ */ new Set();
+  for (const mark of marks) {
+    const parent = mark.parentElement;
+    if (!parent) {
+      continue;
+    }
+    const doc = ownerDocumentOf(parent);
+    if (!doc || typeof doc.createTextNode !== "function") {
+      continue;
+    }
+    const text = String(mark.textContent || "");
+    const node = doc.createTextNode(text);
+    parent.replaceChild(node, mark);
+    parents.add(parent);
+  }
+  for (const parent of parents) {
+    mergeTextNodes(parent);
+  }
+}
+function strayMarks(root) {
+  if (!root || typeof root.querySelectorAll !== "function") {
+    return [];
+  }
+  const found = root.querySelectorAll("mark[" + MARK_ATTR + "]");
+  return found ? Array.from(found) : [];
+}
+
+// src/ui/find-bar.js
+var MESSAGES_SELECTOR = ".agent-chat__messages";
+var JUMPED_CLASS = "agent-chat__msg--jumped";
+var JUMPED_MS = 1500;
+var RESCAN_DELAY = 120;
+function createOverlay(doc, labels) {
+  const element = doc.createElement("div");
+  element.className = "agent-tabs-find";
+  element.setAttribute("role", "search");
+  element.setAttribute("aria-label", labels.findTitle);
+  element.innerHTML = '<div class="agent-tabs-find__row"><input class="b3-text-field b3-text-field--text agent-tabs-find__input" data-role="query" type="text" placeholder="' + escapeHtml(labels.findPlaceholder) + '"><button class="b3-button b3-button--outline agent-tabs-find__toggle" data-toggle="case" title="' + escapeHtml(labels.findCaseSensitive) + '">Aa</button><button class="b3-button b3-button--outline agent-tabs-find__toggle" data-toggle="word" title="' + escapeHtml(labels.findWholeWord) + '">ab</button><span class="agent-tabs-find__count" data-role="count">0/0</span><button class="b3-button b3-button--outline agent-tabs-find__nav" data-action="prev" title="' + escapeHtml(labels.findPrev) + '">︿</button><button class="b3-button b3-button--outline agent-tabs-find__nav" data-action="next" title="' + escapeHtml(labels.findNext) + '">﹀</button><button class="b3-button b3-button--outline agent-tabs-find__nav" data-action="list" title="' + escapeHtml(labels.findList) + '">≡</button><button class="b3-button b3-button--outline agent-tabs-find__nav" data-action="close" title="' + escapeHtml(labels.findClose) + '">×</button></div><div class="agent-tabs-find__list fn__none" data-role="list"></div>';
+  const host = doc.body || doc.documentElement;
+  if (host && typeof host.appendChild === "function") {
+    host.appendChild(element);
+  }
+  return element;
+}
+function openFindBar(options) {
+  const plugin = options.plugin;
+  const L = plugin.L;
+  const panel = options.panel;
+  const onClose = typeof options.onClose === "function" ? options.onClose : () => {
+  };
+  let keyword = String(options.keyword || "");
+  let caseSensitive = false;
+  let wholeWord = false;
+  let matches = [];
+  let current = 0;
+  let marks = null;
+  let timer = 0;
+  let watchTimer = 0;
+  let closed = false;
+  let mutating = false;
+  const doc = panel && panel.ownerDocument || globalThis.document;
+  const element = createOverlay(doc, L);
+  const input = element.querySelector('[data-role="query"]');
+  const countBox = element.querySelector('[data-role="count"]');
+  const listBox = element.querySelector('[data-role="list"]');
+  if (input) {
+    input.value = keyword;
+  }
+  function currentPanel() {
+    if (panel && panel.isConnected) {
+      return panel;
+    }
+    if (plugin && typeof plugin.panelElement === "function") {
+      return plugin.panelElement();
+    }
+    return null;
+  }
+  function messagesRoot() {
+    const alive = currentPanel();
+    if (!alive) {
+      return null;
+    }
+    return alive.querySelector(MESSAGES_SELECTOR);
+  }
+  function place() {
+    const root = messagesRoot();
+    if (!root || typeof root.getBoundingClientRect !== "function") {
+      return;
+    }
+    const rect = root.getBoundingClientRect();
+    if (!rect || !(rect.width > 0)) {
+      return;
+    }
+    const gap = 8;
+    const docEl = doc && doc.documentElement;
+    const viewWidth = Number(globalThis.innerWidth) || Number(docEl && docEl.clientWidth) || 0;
+    if (rect.top > 0) {
+      element.style.top = Math.round(rect.top + gap) + "px";
+    }
+    if (viewWidth > 0 && rect.right > 0 && rect.right <= viewWidth) {
+      element.style.right = Math.max(gap, Math.round(viewWidth - rect.right + gap)) + "px";
+    }
+    element.style.width = Math.round(Math.min(460, Math.max(260, rect.width - gap * 2))) + "px";
+  }
+  function cleanup() {
+    if (marks && marks.length > 0) {
+      clearMarks(marks);
+    }
+    marks = null;
+  }
+  function renderList() {
+    if (!listBox) {
+      return;
+    }
+    if (matches.length === 0) {
+      listBox.innerHTML = '<div class="agent-tabs-find__empty">' + escapeHtml(L.findEmpty) + "</div>";
+      return;
+    }
+    const items = matches.slice(0, 200).map((match, index) => {
+      const role = roleOf(match);
+      const label = role ? "<b>" + escapeHtml(role) + "</b>" : "";
+      return '<div class="agent-tabs-find__item' + (index === current ? " is-active" : "") + '" data-index="' + index + '"><span class="agent-tabs-find__item-index">' + (index + 1) + '</span><span class="agent-tabs-find__item-text">' + label + escapeHtml(snippetOf(match)) + "</span></div>";
+    });
+    listBox.innerHTML = items.join("");
+  }
+  function roleOf(match) {
+    const message = messageElementOf(match);
+    if (!message || !message.classList) {
+      return "";
+    }
+    if (message.classList.contains("agent-chat__msg--user")) {
+      return L.contentRoleUser;
+    }
+    if (message.classList.contains("agent-chat__msg--ai")) {
+      return L.contentRoleAssistant;
+    }
+    return "";
+  }
+  function snippetOf(match) {
+    const text = String(match.nodeText || match.node && match.node.textContent || "").replace(/\s+/g, " ");
+    const start = Math.max(0, match.offset - 18);
+    const end = Math.min(text.length, match.offset + match.length + 18);
+    return (start > 0 ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
+  }
+  function reveal(index) {
+    const match = matches[index];
+    if (!match) {
+      return;
+    }
+    const message = messageElementOf(match);
+    const scroller = scrollerOf(match) || message;
+    if (!scroller) {
+      return;
+    }
+    if (typeof scroller.scrollIntoView === "function") {
+      try {
+        scroller.scrollIntoView({ behavior: "smooth", block: "center" });
+      } catch (error) {
+        scroller.scrollIntoView();
+      }
+    }
+    if (!message || !message.classList) {
+      return;
+    }
+    message.classList.add(JUMPED_CLASS);
+    window.setTimeout(() => {
+      if (message.isConnected) {
+        message.classList.remove(JUMPED_CLASS);
+      }
+    }, JUMPED_MS);
+  }
+  function scrollerOf(match) {
+    const start = match && match.mark ? match.mark : match && match.node;
+    let element2 = start && start.parentElement ? start.parentElement : null;
+    while (element2 && element2.parentElement) {
+      const tag = String(element2.tagName || "").toUpperCase();
+      if (tag === "P" || tag === "LI" || tag === "PRE" || tag === "TD" || tag === "BLOCKQUOTE" || element2.classList && element2.classList.contains("agent-chat__body")) {
+        return element2;
+      }
+      element2 = element2.parentElement;
+    }
+    return start && start.parentElement ? start.parentElement : null;
+  }
+  function rescan(keepIndex, options2) {
+    if (closed) {
+      return;
+    }
+    const previous = current;
+    cleanup();
+    const target = messagesRoot();
+    matches = target ? findAllMatches(target, keyword, { caseSensitive, wholeWord }) : [];
+    matches.forEach((match, index) => {
+      match.index = index;
+    });
+    if (matches.length === 0) {
+      current = 0;
+    } else if (typeof keepIndex === "number") {
+      current = Math.min(Math.max(keepIndex, 0), matches.length - 1);
+    } else {
+      current = Math.min(previous, matches.length - 1);
+    }
+    place();
+    mutating = true;
+    try {
+      const stray = strayMarks(doc);
+      if (stray.length > 0) {
+        clearMarks(stray);
+      }
+      marks = markMatches(matches, current);
+    } finally {
+      mutating = false;
+    }
+    if (countBox) {
+      countBox.textContent = matchCounterText(matches.length ? current + 1 : 0, matches.length);
+    }
+    renderList();
+    if (options2 && options2.reveal && matches.length > 0) {
+      reveal(current);
+    }
+  }
+  function step(delta) {
+    if (matches.length === 0) {
+      return;
+    }
+    current = nextMatchIndex(matches.length ? current + 1 : 0, matches.length, delta) - 1;
+    setCurrentMark(marks, current);
+    if (countBox) {
+      countBox.textContent = matchCounterText(current + 1, matches.length);
+    }
+    renderList();
+    reveal(current);
+  }
+  function jumpTo(index) {
+    if (index < 0 || index >= matches.length) {
+      return;
+    }
+    current = index;
+    setCurrentMark(marks, current);
+    if (countBox) {
+      countBox.textContent = matchCounterText(current + 1, matches.length);
+    }
+    renderList();
+    reveal(current);
+  }
+  function scheduleRescan() {
+    if (timer) {
+      window.clearTimeout(timer);
+    }
+    timer = window.setTimeout(() => {
+      timer = 0;
+      rescan();
+    }, RESCAN_DELAY);
+  }
+  function destroy() {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    if (timer) {
+      window.clearTimeout(timer);
+      timer = 0;
+    }
+    if (watchTimer) {
+      window.clearInterval(watchTimer);
+      watchTimer = 0;
+    }
+    try {
+      cleanup();
+    } catch (error) {
+      if (plugin && typeof plugin.warn === "function") {
+        plugin.warn("find-cleanup", error);
+      }
+    }
+    if (element.remove) {
+      element.remove();
+    }
+    try {
+      onClose();
+    } catch (error) {
+      if (plugin && typeof plugin.warn === "function") {
+        plugin.warn("find-close", error);
+      }
+    }
+  }
+  element.addEventListener("input", (event) => {
+    if (event.target !== input) {
+      return;
+    }
+    keyword = input.value;
+    scheduleRescan();
+  });
+  element.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      destroy();
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      step(event.shiftKey ? -1 : 1);
+    }
+  });
+  element.addEventListener("click", (event) => {
+    const target = event.target && typeof event.target.closest === "function" ? event.target : null;
+    if (!target) {
+      return;
+    }
+    const toggle = target.closest("[data-toggle]");
+    if (toggle) {
+      const which = toggle.getAttribute("data-toggle");
+      if (which === "case") {
+        caseSensitive = !caseSensitive;
+        toggle.classList.toggle("is-on", caseSensitive);
+      } else {
+        wholeWord = !wholeWord;
+        toggle.classList.toggle("is-on", wholeWord);
+      }
+      rescan(0);
+      return;
+    }
+    const action = target.closest("[data-action]");
+    if (action) {
+      const kind = action.getAttribute("data-action");
+      if (kind === "prev") {
+        step(-1);
+      } else if (kind === "next") {
+        step(1);
+      } else if (kind === "list" && listBox) {
+        listBox.classList.toggle("fn__none");
+      } else if (kind === "close") {
+        destroy();
+      }
+      return;
+    }
+    const item = target.closest("[data-index]");
+    if (item) {
+      jumpTo(Number(item.getAttribute("data-index")));
+    }
+  });
+  let observer = null;
+  let observed = null;
+  function attach(target) {
+    if (observer) {
+      observer.disconnect();
+    }
+    observed = target;
+    observer = new MutationObserver(() => {
+      if (closed || mutating) {
+        return;
+      }
+      scheduleRescan();
+    });
+    observer.observe(target, { childList: true, subtree: true, characterData: true });
+  }
+  function watch() {
+    if (closed || typeof MutationObserver !== "function") {
+      return;
+    }
+    const target = messagesRoot();
+    if (target && target !== observed) {
+      attach(target);
+      scheduleRescan();
+      return;
+    }
+    if (!target && observed) {
+      observer.disconnect();
+      observer = null;
+      observed = null;
+    }
+  }
+  watch();
+  watchTimer = window.setInterval(watch, 500);
+  if (keyword) {
+    rescan(0, { reveal: true });
+  }
+  window.setTimeout(() => {
+    if (closed || !input) {
+      return;
+    }
+    input.focus();
+    if (typeof input.select === "function") {
+      input.select();
+    }
+  }, 30);
+  return {
+    element,
+    destroy() {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      destroy();
+    }
+  };
+}
+
+// src/ui/refresh-feedback.js
+function refreshFeedbackOf(result, L) {
+  const status = result && result.status || "error";
+  if (status === "complete") {
+    return { text: L.refreshed, kind: "", duration: 2500 };
+  }
+  if (status === "partial") {
+    const total = Math.max(0, Number(result && result.total) || 0);
+    return {
+      text: String(L.refreshPartial).replace("${count}", String(total)),
+      kind: "",
+      duration: 4e3
+    };
+  }
+  if (status === "aborted") {
+    return { text: L.refreshAborted, kind: "error", duration: 4e3 };
+  }
+  return { text: L.refreshFailed, kind: "error", duration: 5e3 };
 }
 
 // src/ui/settings.js
@@ -2685,7 +4549,15 @@ function openSettingsDialog(plugin) {
       "completionToast",
       L.completionToast,
       '<input class="b3-switch fn__flex-center" data-setting="completionToast" type="checkbox"' + (settings.completionToast ? " checked" : "") + ">"
-    ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>'
+    ) + row(
+      "contentScanLimit",
+      L.contentScanLimit,
+      '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit" type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '" max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1" value="' + settings.contentScanLimit + '">'
+    ) + row(
+      "persistContentIndex",
+      L.persistContentIndex,
+      '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex" type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">"
+    ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>'
   });
   const root = dialog.element;
   const diagBox = root.querySelector('[data-role="diag"]');
@@ -2699,6 +4571,31 @@ function openSettingsDialog(plugin) {
       const diagnostics = plugin.collectDiagnostics();
       diagBox.textContent = diagnostics.text;
       console.log(diagnostics.text);
+      return;
+    }
+    if (action === "clear-content") {
+      const confirmed = await confirmClear(L);
+      if (!confirmed) {
+        return;
+      }
+      const original = target.textContent;
+      target.disabled = true;
+      try {
+        await plugin.contentIndex.clearDisk();
+        settings.persistContentIndex = false;
+        const toggle = root.querySelector('[data-setting="persistContentIndex"]');
+        if (toggle) {
+          toggle.checked = false;
+        }
+        plugin.queueSave(true);
+        target.textContent = L.contentCleared;
+      } catch (error) {
+        target.textContent = L.contentClearFailed;
+      }
+      window.setTimeout(() => {
+        target.textContent = original;
+        target.disabled = false;
+      }, 1600);
       return;
     }
     if (action === "copy") {
@@ -2727,11 +4624,14 @@ function openSettingsDialog(plugin) {
     if (!key) {
       return;
     }
-    if (key === "hotkeys" || key === "completionToast") {
+    if (key === "hotkeys" || key === "completionToast" || key === "persistContentIndex") {
       settings[key] = !!target.checked;
       if (key === "hotkeys") {
         plugin.applyHotkeys();
       }
+    } else if (key === "contentScanLimit") {
+      settings[key] = normalizeContentScanLimit(target.value);
+      target.value = String(settings[key]);
     } else {
       const value = Number(target.value);
       const limits = SETTINGS_LIMITS[key];
@@ -2739,7 +4639,7 @@ function openSettingsDialog(plugin) {
         return;
       }
       settings[key] = clamp(Math.round(value), limits[0], limits[1]);
-      target.value = settings[key];
+      target.value = String(settings[key]);
       if (key === "pollInterval" && plugin.tabBar) {
         plugin.tabBar.schedule();
       }
@@ -2750,6 +4650,36 @@ function openSettingsDialog(plugin) {
     plugin.queueSave(true);
   });
   return dialog;
+}
+function confirmClear(L) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      dialog.destroy();
+      resolve(value);
+    };
+    const dialog = new import_siyuan2.Dialog({
+      title: L.contentClearTitle,
+      width: "360px",
+      content: '<div class="b3-dialog__content"><div class="b3-dialog__action">' + L.contentClearConfirm + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--text" data-action="cancel">' + L.cancel + '</button><button class="b3-button b3-button--cancel" data-action="ok">' + L.confirm + "</button></div></div>"
+    });
+    dialog.element.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
+      if (!target) {
+        return;
+      }
+      done(target.getAttribute("data-action") === "ok");
+    });
+    dialog.element.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        done(false);
+      }
+    });
+  });
 }
 function row(setting, label, control) {
   return '<div class="agent-tabs-settings__row" data-row="' + setting + '"><span class="agent-tabs-settings__label">' + label + "</span>" + control + "</div>";
@@ -2771,6 +4701,7 @@ var FALLBACK_LABELS = {
   maxTabWidth: "页签最大宽度（像素）",
   hotkeys: "启用键盘快捷键",
   completionToast: "其他会话完成时弹出提示",
+  contentScanLimit: "正文搜索候选上限",
   close: "关闭",
   rename: "重命名",
   remove: "删除会话",
@@ -2818,7 +4749,7 @@ var FALLBACK_LABELS = {
   // 会话查找器
   picker: "查找会话",
   pickerTitle: "查找会话",
-  pickerPlaceholder: "输入会话标题搜索…",
+  pickerPlaceholder: "搜索标题和会话内容",
   pickerEmpty: "没有匹配的会话",
   pickerAll: "全部",
   pickerRunning: "运行中",
@@ -2841,6 +4772,22 @@ var FALLBACK_LABELS = {
   // 不能都落成「没有匹配的会话」。
   pickerRefreshPartial: "已更新，但列表不完整",
   pickerRefreshFailed: "刷新失败，下面是已有结果",
+  // 正文搜索。措辞要和「没有匹配」区分开：
+  // 扫描没结束时给的是过程说明，不是结论。
+  contentSearching: "没有标题匹配，正文仍在检索…",
+  contentScanning: "正文已扫描 ${done}/${total} 个会话",
+  contentScanFailed: "${count} 个会话读取失败",
+  contentScanLimited: "候选超过 ${limit} 个，其余已跳过",
+  contentScanStale: "${count} 条是旧内容",
+  contentStale: "内容可能已更新",
+  contentRoleUser: "我：",
+  contentRoleAssistant: "助手：",
+  persistContentIndex: "保留正文索引",
+  contentClearIndex: "清除正文索引",
+  contentClearTitle: "清除正文索引",
+  contentClearConfirm: "清除后需要重新扫描会话正文，确定继续？",
+  contentCleared: "已清除",
+  contentClearFailed: "清除失败",
   // 未读与完成提醒
   unreadCount: "${count} 个未读",
   markAllRead: "全部标为已读",
@@ -2859,11 +4806,28 @@ var FALLBACK_LABELS = {
   tabDone: "有新结果",
   tabPinned: "已固定",
   switchTabs: "切换会话页签",
-  keyboardHint: "方向键切换，Enter 打开，Shift+F10 打开菜单"
+  keyboardHint: "方向键切换，Enter 打开，Shift+F10 打开菜单",
+  // 会话内查找条
+  findTitle: "在会话里查找",
+  findInSession: "在当前会话中查找",
+  findOpening: "正在打开查找条…",
+  findPlaceholder: "输入要定位的文字",
+  findCaseSensitive: "区分大小写",
+  findWholeWord: "全词匹配",
+  findPrev: "上一处",
+  findNext: "下一处",
+  findList: "命中列表",
+  findClose: "关闭",
+  findEmpty: "正文里没有找到",
+  findAlreadyOpen: "查找条已经开着了",
+  // 手动刷新的结果反馈
+  refreshPartial: "只同步到 ${count} 个会话，可能不完整",
+  refreshAborted: "标签栏还没准备好，请稍后再试",
+  refreshFailed: "刷新失败，请稍后再试"
 };
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.3.2" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.4.0" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
@@ -2879,14 +4843,32 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.saveChain = Promise.resolve();
     this.pinLocks = /* @__PURE__ */ new Map();
     this.pickerOpen = false;
+    this.findBar = null;
     this.managerPromise = null;
     this.lastManagerResult = null;
     this.settings = Object.assign({}, DEFAULT_SETTINGS);
-    this.state = { pins: [], openTabs: [], initialized: false };
+    this.state = { pins: [], openTabs: [], activeTabId: "", initialized: false };
     this.store = new SessionStore();
     this.requester = createRequester(import_siyuan3.fetchPost);
     this.repository = createSessionRepository(this.requester, () => this.isAlive());
     this.storage = createStorage(this);
+    this.contentStorage = createContentIndexStorage({
+      plugin: this,
+      isAlive: () => this.isAlive(),
+      warn: (key, ...args) => this.warn("content-" + key, ...args),
+      budgetChars: CONTENT_DISK_CHARS,
+      budgetEntries: CONTENT_DISK_ENTRIES
+    });
+    this.contentIndex = createContentIndex({
+      repository: createContentRepository(this.requester, () => this.isAlive()),
+      storage: this.contentStorage,
+      // 传函数而不是值：设置面板改完立刻生效，不用重载插件。
+      // 关掉之后既不再读盘也不再写盘，但已经攒着的那批会先落盘再停。
+      persist: () => this.settings.persistContentIndex,
+      isAlive: () => this.isAlive(),
+      warn: (key, ...args) => this.warn("content-" + key, ...args),
+      scanLimit: () => this.settings.contentScanLimit
+    });
     this.adapter = createAgentPanelAdapter({
       getPanel: () => this.panelElement(),
       warn: (key, ...args) => this.warn("adapter-" + key, ...args),
@@ -2906,6 +4888,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       },
       onCommit: (id) => {
         this.openTab(id);
+        this.markRestored();
         this.queueSave(true);
         if (this.tabBar) {
           this.tabBar.render(true);
@@ -2957,6 +4940,15 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (this.tabBar) {
       this.tabBar.destroy();
       this.tabBar = null;
+    }
+    if (this.findBar) {
+      const bar = this.findBar;
+      this.findBar = null;
+      bar.destroy();
+    }
+    if (this.contentIndex) {
+      this.contentIndex.dispose();
+      this.contentIndex = null;
     }
     this.unbindHotkeys();
   }
@@ -3018,6 +5010,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.settings = data.settings;
       this.state.pins = data.pins;
       this.state.openTabs = data.openTabs;
+      this.state.activeTabId = data.activeTabId;
       this.state.initialized = data.initialized;
       this.store.restoreUnread(data.unread);
     } catch (error) {
@@ -3030,6 +5023,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       settings: this.settings,
       pins: this.state.pins,
       openTabs: this.state.openTabs,
+      activeTabId: this.state.activeTabId,
       initialized: this.state.initialized,
       unread: this.store.unreadSnapshot()
     };
@@ -3085,6 +5079,15 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.queueSave();
     }
   }
+  /**
+   * 关闭重启恢复：用户或原生已经自己切换过了。
+   *
+   * 恢复的目标是「上次停在的那个页签」。一旦有人手动切到别处，
+   * 再去按磁盘上的旧记录切回来就是跟用户抢控制权，所以这里一次性关死。
+   */
+  markRestored() {
+    restoreStateOf(this).done = true;
+  }
   /* ---------- 页签集合 ---------- */
   isPinned(id) {
     return this.state.pins.includes(id);
@@ -3111,6 +5114,21 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (!this.isOpen(id)) {
       this.state.openTabs.push(id);
     }
+    this.setActiveTab(id);
+  }
+  /**
+   * 记住「当前停在哪个页签」。
+   *
+   * 只为了重启后知道先恢复哪一个：openTabs 只保序，不保「停在哪」。
+   * 不写盘也不发通知，保存交给调用方原来的 queueSave。
+   */
+  setActiveTab(id) {
+    const next = String(id || "");
+    if (this.state.activeTabId === next) {
+      return false;
+    }
+    this.state.activeTabId = next;
+    return true;
   }
   closeTab(id) {
     const index = this.state.openTabs.indexOf(id);
@@ -3118,6 +5136,9 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       return false;
     }
     this.state.openTabs.splice(index, 1);
+    if (this.state.activeTabId === id) {
+      this.state.activeTabId = "";
+    }
     return true;
   }
   /**
@@ -3377,9 +5398,17 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       click: () => this.openPicker()
     });
     menu.addItem({
+      // 和上面「查找会话」的 iconSearch 区分开：那是跨会话找标题，
+      // 这个是钻进当前会话正文里定位。iconZoomIn 放大镜带加号，
+      // 两个入口一眼能分辨。
+      icon: "iconZoomIn",
+      label: L.findInSession,
+      click: () => void this.openFindFromMenu()
+    });
+    menu.addItem({
       icon: "iconRefresh",
       label: L.refreshNow,
-      click: () => void this.refreshNow()
+      click: () => void this.refreshFromMenu()
     });
     if (this.store.unreadCount() > 0) {
       menu.addItem({
@@ -3672,14 +5701,138 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     const dialog = openSessionPicker({
       plugin: this,
       store: this.store,
+      contentIndex: this.contentIndex,
       switchTo: (id) => this.switchTo(id),
-      openManager: (id, options) => this.openManager(id, options)
+      openManager: (id, options) => this.openManager(id, options),
+      openFind: (options) => this.openFind(options)
     });
     const originalDestroy = dialog.destroy.bind(dialog);
     dialog.destroy = () => {
       this.pickerOpen = false;
       return originalDestroy();
     };
+  }
+  /**
+   * 在会话正文里打开查找条。
+   *
+   * 从查找器带关键词进来时，切换是异步的：会话内容要等原生面板渲染完才有。
+   * 这里不猜时间，轮询等「面板里出现了目标会话的消息容器」再开条。
+   *
+   * 返回 true 表示查找条已经打开。返回 false 只有两种原因：面板根本没开，
+   * 或者已经开着一个了 —— 调用方据此给用户说清是哪一种，不能静默失败。
+   */
+  async openFind(options) {
+    if (!this.isAlive()) {
+      return false;
+    }
+    if (this.findBar) {
+      return false;
+    }
+    const keyword = String(options && options.keyword || "");
+    const panel = await this.waitForChartedPanel(options && options.after);
+    if (!panel) {
+      return false;
+    }
+    this.findBar = openFindBar({
+      plugin: this,
+      panel,
+      keyword,
+      onClose: () => {
+        this.findBar = null;
+      }
+    });
+    return true;
+  }
+  /**
+   * 等原生面板进入可查找的状态。
+   *
+   * 有 after 这个 Promise 就先等它（切换完成），再等容器里出现消息。
+   * 每 100ms 看一次，最多 3 秒。
+   *
+   * 关键是最后那一档兜底：等满 3 秒还没消息，只要面板和消息容器都在，
+   * 仍然把面板交出去 —— 空会话本来就一条消息都没有，此时「找不到关键字」
+   * 是正确结果；此前这里一律返回 null，用户在空会话里点菜单会毫无反应。
+   * 面板本身不在，才真的返回 null。
+   */
+  async waitForChartedPanel(after) {
+    if (after) {
+      try {
+        await after;
+      } catch (error) {
+      }
+    }
+    const deadline = Date.now() + 3e3;
+    let fallback = null;
+    while (Date.now() < deadline && this.isAlive()) {
+      const panel = this.panelElement();
+      const messages = panel && panel.querySelector(".agent-chat__messages");
+      if (messages) {
+        if (messages.querySelector(".agent-chat__msg")) {
+          return panel;
+        }
+        fallback = panel;
+      }
+      await sleep(100);
+    }
+    return fallback;
+  }
+  /**
+   * 菜单里的「在会话里查找」。
+   *
+   * openFind 是给查找器（带关键词、带切换 Promise）用的通用入口，
+   * 失败时只能返回 false，因为它不知道调用方是谁。菜单这一侧必须
+   * 有可见反馈：面板没开、面板里还没有消息，都是用户点完「什么都没
+   * 发生」的典型场景，此前就是这样静默失败的。
+   */
+  async openFindFromMenu() {
+    if (!this.isAlive()) {
+      return;
+    }
+    if (this.findBar) {
+      (0, import_siyuan3.showMessage)(this.L.findAlreadyOpen, 3e3);
+      return;
+    }
+    (0, import_siyuan3.showMessage)(this.L.findOpening, 2e3);
+    const done = await this.openFind({});
+    if (!done && this.isAlive()) {
+      (0, import_siyuan3.showMessage)(this.L.panelNotOpen, 4e3, "error");
+    }
+  }
+  /**
+   * 菜单里的「立即刷新」。
+   *
+   * refreshNow 有返回值但此前没人消费，点完界面上一点动静都没有。
+   * 这里做三件事：立刻提示「正在刷新」、跑完按 status 报结果、
+   * 异常兜住也报出来——用户必须知道这一下到底成没成。
+   */
+  async refreshFromMenu() {
+    if (!this.isAlive()) {
+      return;
+    }
+    if (this.refreshPending) {
+      (0, import_siyuan3.showMessage)(this.L.refreshing, 2e3);
+      return;
+    }
+    this.refreshPending = true;
+    (0, import_siyuan3.showMessage)(this.L.refreshing, 4e3);
+    let result = null;
+    try {
+      result = await this.refreshNow();
+    } catch (error) {
+      if (this.isAlive()) {
+        this.warn("menu-refresh", "手动刷新抛错：" + String(error && error.message || error).slice(0, 160));
+      }
+    }
+    this.refreshPending = false;
+    if (!this.isAlive()) {
+      return;
+    }
+    const feedback = refreshFeedbackOf(result, this.L);
+    if (feedback.kind) {
+      (0, import_siyuan3.showMessage)(feedback.text, feedback.duration, feedback.kind);
+    } else {
+      (0, import_siyuan3.showMessage)(feedback.text, feedback.duration);
+    }
   }
   openSettings() {
     openSettingsDialog(this);
@@ -3864,7 +6017,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       const ago = Math.max(0, Math.round((Date.now() - completeAt) / 1e3));
       add(
         L.diagLastSuccess,
-        ago < 60 ? L.syncJustNow.replace("", "") : L.syncMinutesAgo.replace("${count}", String(Math.round(ago / 60))),
+        ago < 60 ? L.syncJustNow : L.syncMinutesAgo.replace("${count}", String(Math.round(ago / 60))),
         ago < 300 ? "ok" : "warn"
       );
     } else {

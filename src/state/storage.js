@@ -8,7 +8,7 @@
  * 保存函数必须是 async 的：saveData 返回 Promise，0.2.x 里用同步 try/catch
  * 只兜得住"调用即抛"，兜不住异步拒绝，失败会变成未处理的 Promise rejection。
  */
-import {DEFAULT_SETTINGS, SCHEMA_VERSION, STORAGE_NAME} from "../constants.js";
+import {DEFAULT_SETTINGS, SCHEMA_VERSION, STORAGE_NAME, normalizeContentScanLimit} from "../constants.js";
 
 function sanitizeIds(list) {
     const result = [];
@@ -40,6 +40,10 @@ function sanitizeSettings(raw) {
             settings[key] = raw[key];
         }
     }
+    // 数值型设置只过了 typeof，脏值照样能进来：磁盘上的 contentScanLimit
+    // 可能是 0、-1、3.5 或者超出范围。它们不会让插件崩，
+    // 但会让正文搜索静默失效或者一次扫几千个会话，所以统一规整。
+    settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
     return settings;
 }
 
@@ -53,6 +57,7 @@ export function parseState(raw) {
         settings: Object.assign({}, DEFAULT_SETTINGS),
         pins: [],
         openTabs: [],
+        activeTabId: "",
         initialized: false,
         unread: {},
     };
@@ -65,6 +70,9 @@ export function parseState(raw) {
         settings: sanitizeSettings(raw.settings),
         pins: sanitizeIds(raw.pins),
         openTabs: sanitizeIds(raw.openTabs),
+        // 上次退出时停在哪个页签。重启后用它决定先恢复到哪一个，
+        // 没有这个字段（老版本写的盘）就退回 openTabs[0]。
+        activeTabId: typeof raw.activeTabId === "string" ? raw.activeTabId.trim() : "",
         // v1 里 initialized 从来没被写进磁盘，靠「openTabs 存在」推断。
         initialized: typeof raw.initialized === "boolean" ? raw.initialized
             : (Array.isArray(raw.openTabs) ? true : false),
@@ -101,6 +109,7 @@ export function createStorage(plugin) {
                 settings: snapshot.settings,
                 pins: snapshot.pins,
                 openTabs: snapshot.openTabs,
+                activeTabId: snapshot.activeTabId || "",
                 initialized: !!snapshot.initialized,
                 unread: snapshot.unread || {},
             };

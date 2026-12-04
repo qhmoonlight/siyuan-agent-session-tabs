@@ -61,11 +61,102 @@ export class StubClassList {
     }
 }
 
+/**
+ * 只取元素子节点。
+ *
+ * 真实 DOM 里 `children` 只含元素节点，文本节点在 `childNodes` 里；
+ * 桩如果两者返回同一个数组，靠 `children` 遍历的代码会把文本节点也算进去，
+ * 在测试里过、到实机上因为拿不到文本节点而失效。所以这里必须分开。
+ */
+/** 只含元素节点的只读视图，语义对齐真实 DOM 的 HTMLCollection。 */
+class StubCollection {
+    constructor(nodes) {
+        this._list = nodes;
+        this.length = nodes.length;
+        for (let index = 0; index < nodes.length; index++) {
+            this[index] = nodes[index];
+        }
+    }
+
+    item(index) {
+        return this._list[index] || null;
+    }
+
+    namedItem() {
+        return null;
+    }
+
+    /**
+     * NodeList 在实机上有 forEach，所以桩也保留它——
+     * 这是唯一一个能让「照实机写」的代码在桩里同样跑通的数组式方法。
+     * slice/map/filter/indexOf 一律不提供：实机的 NodeList 和
+     * HTMLCollection 都没有这些，桩里提供就等于放行 bug。
+     */
+    forEach(callback, thisArg) {
+        for (let index = 0; index < this._list.length; index++) {
+            callback.call(thisArg, this._list[index], index, this);
+        }
+    }
+
+    * [Symbol.iterator]() {
+        for (const node of this._list) {
+            yield node;
+        }
+    }
+}
+
+function elementNodes(element) {
+    if (!element) {
+        return new StubCollection([]);
+    }
+    return new StubCollection((element._nodes || []).filter((node) => node.nodeType === 1));
+}
+
+/** 从父节点上摘掉，不接 parentElement。 */
+function detach(node) {
+    const parent = node.parentElement;
+    if (!parent) {
+        return;
+    }
+    parent._nodes = (parent._nodes || []).filter((item) => item !== node);
+    node.parentElement = null;
+}
+
 export class StubText {
     constructor(text) {
         this.nodeType = 3;
         this.textContent = String(text);
         this.parentElement = null;
+    }
+
+    // 真实 DOM 的文本节点也有 childNodes，只是永远为空。
+    // 走 childNodes 遍历的代码（比如正文查找）遇到 undefined 会直接崩。
+    get childNodes() {
+        return [];
+    }
+
+    /**
+     * 在 offset 处把文本节点切成两段，返回后半段。
+     *
+     * 会话内查找要把命中那一段单独包进 <mark>，靠的就是这个：
+     * 先在起点切一刀、再在长度处切一刀，中间那段正好是命中文字。
+     * 桩里也得有，否则包裹逻辑在测试里走不到。
+     */
+    splitText(offset) {
+        const text = String(this.textContent || "");
+        const at = Math.max(0, Math.min(offset, text.length));
+        const head = text.slice(0, at);
+        const tail = text.slice(at);
+        const node = new StubText(tail);
+        node.ownerDocument = this.ownerDocument;
+        this.textContent = head;
+        const parent = this.parentElement;
+        if (parent) {
+            const index = parent.childNodes.indexOf(this);
+            parent.childNodes.splice(index < 0 ? parent.childNodes.length : index + 1, 0, node);
+            node.parentElement = parent;
+        }
+        return node;
     }
 }
 
@@ -73,7 +164,7 @@ export class StubElement {
     constructor(tagName) {
         this.nodeType = 1;
         this.tagName = String(tagName || "div").toUpperCase();
-        this.children = [];
+        this._nodes = [];
         this.parentElement = null;
         this.attributes = new Map();
         this.classList = new StubClassList(this);
@@ -83,7 +174,6 @@ export class StubElement {
         this.hidden = false;
         this.listeners = new Map();
         this.title = "";
-        this.value = "";
         this.checked = false;
         this.focused = false;
         this.scrollLeft = 0;
@@ -108,7 +198,7 @@ export class StubElement {
 
     set innerHTML(value) {
         this._innerHTML = String(value == null ? "" : value);
-        this.children = [];
+        this._nodes = [];
         for (const node of parseHTML(this._innerHTML)) {
             this.appendChild(node);
         }
@@ -129,11 +219,11 @@ export class StubElement {
                 parts.push(node.textContent);
                 return;
             }
-            if (node.__text !== undefined && node.children.length === 0) {
+            if (node.__text !== undefined && node.childNodes.length === 0) {
                 parts.push(node.__text);
                 return;
             }
-            for (const child of node.children) {
+            for (const child of node.childNodes) {
                 walk(child);
             }
         };
@@ -142,34 +232,49 @@ export class StubElement {
     }
 
     set textContent(value) {
-        this.children = [];
+        this._nodes = [];
         this.__text = String(value == null ? "" : value);
     }
 
+    get childNodes() {
+        return this._nodes;
+    }
+
+    /** 只含元素节点，和真实 DOM 的 HTMLCollection 语义一致。 */
+    get children() {
+        return elementNodes(this);
+    }
+
     get firstChild() {
-        return this.children[0] || null;
+        return this._nodes[0] || null;
     }
 
     get lastElementChild() {
-        return this.children.length ? this.children[this.children.length - 1] : null;
+        return this._nodes.length ? this._nodes[this._nodes.length - 1] : null;
     }
 
     get previousElementSibling() {
         if (!this.parentElement) {
             return null;
         }
-        const siblings = this.parentElement.children;
-        const index = siblings.indexOf(this);
-        return index > 0 ? siblings[index - 1] : null;
+        const siblings = elementNodes(this.parentElement);
+        let previous = null;
+        for (let index = 0; index < siblings.length; index++) {
+            if (siblings[index] === this) {
+                return previous;
+            }
+            previous = siblings[index];
+        }
+        return null;
     }
 
     appendChild(node) {
         if (node.parentElement) {
-            node.parentElement.children = node.parentElement.children.filter((item) => item !== node);
+            detach(node);
         }
         node.parentElement = this;
         node.ownerDocument = this.ownerDocument || this;
-        this.children.push(node);
+        this._nodes.push(node);
         return node;
     }
 
@@ -178,19 +283,34 @@ export class StubElement {
             return this.appendChild(node);
         }
         if (node.parentElement) {
-            node.parentElement.children = node.parentElement.children.filter((item) => item !== node);
+            detach(node);
         }
         node.parentElement = this;
         node.ownerDocument = this.ownerDocument || this;
-        const index = this.children.indexOf(reference);
-        this.children.splice(index < 0 ? this.children.length : index, 0, node);
+        const index = this._nodes.indexOf(reference);
+        this._nodes.splice(index < 0 ? this._nodes.length : index, 0, node);
         return node;
     }
 
     removeChild(node) {
-        this.children = this.children.filter((item) => item !== node);
+        this._nodes = this._nodes.filter((item) => item !== node);
         node.parentElement = null;
         return node;
+    }
+
+    replaceChild(node, reference) {
+        const index = this._nodes.indexOf(reference);
+        if (index < 0) {
+            return reference;
+        }
+        if (node.parentElement) {
+            detach(node);
+        }
+        this._nodes[index] = node;
+        node.parentElement = this;
+        node.ownerDocument = this.ownerDocument || this;
+        reference.parentElement = null;
+        return reference;
     }
 
     remove() {
@@ -204,8 +324,8 @@ export class StubElement {
         if (!parent) {
             return;
         }
-        const index = parent.children.indexOf(this);
-        parent.children[index] = node;
+        const index = parent.childNodes.indexOf(this);
+        parent.childNodes[index] = node;
         node.parentElement = parent;
         node.ownerDocument = parent.ownerDocument;
         this.parentElement = null;
@@ -216,8 +336,8 @@ export class StubElement {
         if (!parent) {
             return;
         }
-        const index = parent.children.indexOf(this);
-        parent.children.splice(index + 1, 0, node);
+        const index = parent.childNodes.indexOf(this);
+        parent.childNodes.splice(index + 1, 0, node);
         node.parentElement = parent;
         node.ownerDocument = parent.ownerDocument;
     }
@@ -249,6 +369,20 @@ export class StubElement {
         this.attributes.set(String(name), String(value));
         if (name === "class") {
             this.className = value;
+        }
+        // 真实浏览器会把 style="a:b;c:d" 解析进 element.style，
+        // 桩不解析的话，靠 inline style 判断隐藏的逻辑就永远读不到值。
+        if (name === "style") {
+            applyInlineStyle(this.style, value);
+        }
+        // 真实浏览器里 <input value="60"> 会把 value 属性映射成 property，
+        // 桩不映射的话，读 input.value 永远拿到空串，测设置面板就只能测个寂寞。
+        // 注意 tagName 在桩里是大写（跟真实 DOM 一致），不能写 "input"。
+        if (name === "value" && this.tagName === "INPUT") {
+            this.value = String(value);
+        }
+        if (name === "checked" && this.tagName === "INPUT") {
+            this.checked = value !== null && value !== "false";
         }
     }
 
@@ -393,7 +527,7 @@ export class StubElement {
         const parts = parseSelector(selector);
         const result = [];
         const walk = (node) => {
-            for (const child of node.children) {
+            for (const child of node.childNodes) {
                 if (child.nodeType !== 1) {
                     continue;
                 }
@@ -404,8 +538,11 @@ export class StubElement {
             }
         };
         walk(this);
-        result.forEach = Array.prototype.forEach.bind(result);
-        return result;
+        // 实机的 querySelectorAll 返回 NodeList：有 length、下标、forEach、
+        // Symbol.iterator，但没有 slice/map/filter/indexOf。之前这里返回的是
+        // 真数组，测试里写 .filter() 也能过，到了实机就炸——现在收回到
+        // StubCollection，把这个后门堵上。
+        return new StubCollection(result);
     }
 }
 
@@ -457,8 +594,33 @@ function matchesPart(element, part) {
 
 const VOID_TAGS = new Set(["br", "img", "input", "hr", "meta", "link", "use", "path"]);
 
+/**
+ * 把 style="display: none; visibility: hidden" 解析进桩元素的 style 对象。
+ *
+ * 只处理声明式写法，不处理 !important 与自定义属性——测试里用不到。
+ */
+function applyInlineStyle(style, value) {
+    const text = String(value == null ? "" : value);
+    for (const chunk of text.split(";")) {
+        const at = chunk.indexOf(":");
+        if (at < 0) {
+            continue;
+        }
+        const rawName = chunk.slice(0, at).trim();
+        const rawValue = chunk.slice(at + 1).trim();
+        if (!rawName || !rawValue) {
+            continue;
+        }
+        // CSS 里的 display 与 JS 里的 style.display 都是小驼峰，跟着转一下。
+        const name = rawName.replace(/-([a-z])/g, (all, letter) => letter.toUpperCase());
+        style[name] = rawValue;
+    }
+}
+
 function parseHTML(html) {
-    const root = {children: []};
+    // 解析用的临时根，结构要跟 StubElement 的存储对齐：
+    // 内容是 _nodes，children 只是「元素子节点」的视图。
+    const root = {nodeType: 1, _nodes: []};
     const stack = [root];
     let index = 0;
     const text = String(html);
@@ -508,7 +670,10 @@ function parseHTML(html) {
         // 事件冒泡、isConnected、closest 都靠这条父链；漏接的话
         // 解析出来的子节点会变成孤岛，往容器上挂的监听永远收不到。
         const parent = stack[stack.length - 1];
-        parent.children.push(element);
+        if (!parent._nodes) {
+            parent._nodes = [];
+        }
+        parent._nodes.push(element);
         element.parentElement = parent.nodeType === 1 ? parent : null;
         if (element.parentElement) {
             element.ownerDocument = parent.ownerDocument || element.ownerDocument;
@@ -518,11 +683,28 @@ function parseHTML(html) {
         }
     }
 
-    return root.children;
+    return root._nodes;
+}
+
+/**
+ * 把 HTML 实体还原成文本。
+ *
+ * 真实浏览器解析 innerHTML 时会把 &lt; 之类还原成对应字符，
+ * textContent 读到的就是原始文本。桩如果只保留 &lt; 原文，
+ * 断言「尖括号不能被当成标签」时就会两头都错：既不是标签，也不是原文。
+ * 这里只处理转义最常见的五个实体。
+ */
+function decodeEntities(value) {
+    return String(value)
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&amp;/g, "&");
 }
 
 function pushText(parent, value) {
-    const trimmed = String(value);
+    const trimmed = decodeEntities(String(value));
     if (trimmed.trim() === "" && parent.__text !== undefined) {
         return;
     }
@@ -531,7 +713,10 @@ function pushText(parent, value) {
     if (node.parentElement) {
         node.ownerDocument = parent.ownerDocument || node.ownerDocument;
     }
-    parent.children.push(node);
+    if (!parent._nodes) {
+        parent._nodes = [];
+    }
+    parent._nodes.push(node);
 }
 
 /* ---------- 事件 ---------- */
@@ -572,10 +757,67 @@ export function createDocument() {
         node.ownerDocument = doc;
         return node;
     };
+    // 查找条要往 head 里注入 ::highlight() 规则，真实 document 一定有 head，
+    // 桩里没有的话 ensureHighlightStyles 会一路失败，测不出注入是否发生。
+    doc.head = new StubElement("head");
+    doc.head.ownerDocument = doc;
+    doc.head.__connected = true;
+    doc.appendChild(doc.head);
     doc.body = new StubElement("body");
     doc.body.ownerDocument = doc;
     doc.body.__connected = true;
     doc.appendChild(doc.body);
+    // 只有三个工厂方法是不够的：find-mark 用 getElementById 判断样式注入
+    // 是否做过，缺了它就永远重新注入一遍。
+    // Range：find-mark 的主路径要把命中转成 Range 交给 CSS.highlights。
+    // 桩只记起止位置，够断言「挂上去的是不是这一处」用。
+    doc.createRange = () => ({
+        startContainer: null,
+        startOffset: 0,
+        endContainer: null,
+        endOffset: 0,
+        collapsed: true,
+        setStart(node, offset) {
+            this.startContainer = node;
+            this.startOffset = offset;
+            this.collapsed = this.startContainer === this.endContainer
+                && this.startOffset === this.endOffset;
+        },
+        setEnd(node, offset) {
+            this.endContainer = node;
+            this.endOffset = offset;
+            this.collapsed = this.startContainer === this.endContainer
+                && this.startOffset === this.endOffset;
+        },
+        toString() {
+            const node = this.startContainer;
+            if (!node || typeof node.textContent !== "string") {
+                return "";
+            }
+            return node.textContent.slice(this.startOffset, this.endOffset);
+        },
+    });
+    doc.getElementById = (id) => {
+        const wanted = String(id);
+        let found = null;
+        const walk = (node) => {
+            if (found) {
+                return;
+            }
+            for (const child of node.childNodes) {
+                if (child.nodeType !== 1) {
+                    continue;
+                }
+                if (child.id === wanted || child.getAttribute("id") === wanted) {
+                    found = child;
+                    return;
+                }
+                walk(child);
+            }
+        };
+        walk(doc);
+        return found;
+    };
     return doc;
 }
 

@@ -4,7 +4,7 @@
   "description": "为思源内置 AI 智能体面板添加会话标签栏（源码工程；版本号只在 plugin.json 维护，构建时注入）",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test test/agent-tabs.test.js test/dom.test.js test/switch.test.js test/release.test.js test/ui-031.test.js test/picker-actions.test.js",
+    "test": "node --test test/agent-tabs.test.js test/dom.test.js test/switch.test.js test/release.test.js test/ui-031.test.js test/picker-actions.test.js test/content-search.test.js test/content-storage.test.js test/find-match.test.js test/find-thinking.test.js test/find-bar.test.js test/find-mark.test.js test/restore.test.js test/menu-feedback.test.js",
     "check": "node scripts/build.mjs --check"
   },
   "devDependencies": {

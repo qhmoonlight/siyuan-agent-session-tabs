@@ -17,6 +17,9 @@ export class SessionStore {
         this.activeId = "";
         this.lastKnownSessionId = "";
         this.pendingSwitchId = "";
+        // pendingSwitchId 是什么时候记下的。原生切换失败时插件收不到任何通知，
+        // 只能靠轮询发现「这个请求迟迟没被确认」，所以得记时间才判得了「超过一个轮询周期」。
+        this.pendingSwitchAt = 0;
         // 会话 id → 观测到「运行结束」的时间戳。用 Map 而不是 Set，
         // 是为了将来能按时间排序，也方便诊断里显示先后。
         this.unread = new Map();
@@ -130,6 +133,7 @@ export class SessionStore {
         this.lastKnownSessionId = id;
         if (this.pendingSwitchId === id) {
             this.pendingSwitchId = "";
+            this.pendingSwitchAt = 0;
         }
         this.unread.delete(id);
         return changed;
@@ -140,6 +144,23 @@ export class SessionStore {
      */
     requestSwitch(id) {
         this.pendingSwitchId = id || "";
+        this.pendingSwitchAt = this.pendingSwitchId ? Date.now() : 0;
+    }
+
+    /**
+     * 放弃一次迟迟没被确认的切换请求。
+     *
+     * 原生切换失败（busy 拦下、网络异常）时插件拿不到任何回调，pending 会一直挂着，
+     * 表现为那个页签一直是半透明的「正在切换」。轮询发现请求已经过期就调它收掉。
+     * 返回是否真的清掉了一个请求。
+     */
+    cancelSwitch() {
+        if (!this.pendingSwitchId) {
+            return false;
+        }
+        this.pendingSwitchId = "";
+        this.pendingSwitchAt = 0;
+        return true;
     }
 
     /**
@@ -154,6 +175,7 @@ export class SessionStore {
 
     clearPending() {
         this.pendingSwitchId = "";
+        this.pendingSwitchAt = 0;
     }
 
     markRead(id) {

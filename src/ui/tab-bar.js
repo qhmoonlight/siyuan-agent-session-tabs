@@ -10,7 +10,14 @@
 import {
     COMPACT_WIDTH,
     HEADER_SELECTOR,
+    POLL_BACKOFF_STEPS,
 } from "../constants.js";
+import {
+    RESTORE_MAX_ATTEMPTS,
+    pickRestoreTarget,
+    restoreStateOf,
+    shouldRestore,
+} from "../state/restore.js";
 import {
     captureFocus,
     clamp,
@@ -50,6 +57,8 @@ export class TabBar {
         this.resizeObserver = null;
         this.resizeTimer = 0;
 
+        // 重启后恢复页签状态用的标记挂在这个实例上，
+        // 真正的「只恢复一次」记在 plugin 上（见 maybeRestore），因为标签栏会重建。
         this.onClick = this.onClick.bind(this);
         this.onContextMenu = this.onContextMenu.bind(this);
         this.onWheel = this.onWheel.bind(this);
@@ -211,7 +220,7 @@ export class TabBar {
         if (!this.failStreak) {
             return base;
         }
-        const steps = [15, 30, 60];
+        const steps = POLL_BACKOFF_STEPS;
         const step = steps[Math.min(this.failStreak, steps.length) - 1] * 1000;
         return Math.max(base, step);
     }
@@ -328,6 +337,7 @@ export class TabBar {
                 this.resolveActive();
                 this.render(false);
                 this.ctx.onSynced();
+                this.maybeRestore();
             }
             return {
                 status,
@@ -417,7 +427,89 @@ export class TabBar {
             this.plugin.openTab(next);
         }
         this.store.commitActive(next);
+        this.dropStaleSwitch(next);
         return changed;
+    }
+
+    /**
+     * 重启后把页签对应的会话恢复出来。
+     *
+     * 为什么必须主动做：思源重启后面板 initSessions() 会新建一个空会话，
+     * 原生不会回到上次的会话；而 detectActiveId() 认不出这个空会话（它不在会话列表里），
+     * resolveActive() 因此直接返回，没人发切换，页签就一直空着等用户手点。
+     *
+     * 状态放在 plugin 上而不是这里，因为标签栏会随面板重建；
+     * 「整个插件生命周期只恢复一次」必须跨重建成立，否则用户手动切走后又被拽回来。
+     */
+    maybeRestore() {
+        if (this.destroyed) {
+            return false;
+        }
+        const state = restoreStateOf(this.plugin);
+        if (state.done || state.busy) {
+            return false;
+        }
+        const openTabs = this.plugin.state.openTabs;
+        const available = this.store.sessions.map((session) => session.id);
+        const options = {
+            openTabs,
+            available,
+            activeTabId: this.plugin.state.activeTabId,
+            currentId: this.store.activeId,
+            pending: !!this.store.pendingSwitchId,
+            hasInstance: !!this.ctx.adapter.findInstance(),
+        };
+        const target = pickRestoreTarget(options);
+        if (!target || !shouldRestore(options)) {
+            return false;
+        }
+        if (state.attempts >= RESTORE_MAX_ATTEMPTS) {
+            state.done = true;
+            this.ctx.warn("restore-giveup", "试了 " + RESTORE_MAX_ATTEMPTS +
+                " 次都没能回到页签对应的会话，等用户手动切换");
+            return false;
+        }
+        state.attempts += 1;
+        state.busy = true;
+        void this.ctx.switchTo(target).then((ok) => {
+            state.busy = false;
+            if (this.destroyed) {
+                return;
+            }
+            if (ok) {
+                state.done = true;
+                state.attempts = 0;
+                this.ctx.clearWarn("restore-giveup");
+            }
+        }).catch(() => {
+            state.busy = false;
+        });
+        return true;
+    }
+
+    /**
+     * 收掉迟迟没被确认的切换请求。
+     *
+     * 用户点了会话、插件记下 pending，然后原生那边失败了（busy 拦下、网络异常），
+     * 插件收不到任何通知，页签就会一直挂着半透明的「正在切换」。
+     * 这里用轮询兜底：已经过了一个轮询周期，而原生读到的当前会话还不是它，就认定失败。
+     * 时长取 pollMillis()，因为轮询间隔本身是用户可配的（5～60 秒）。
+     */
+    dropStaleSwitch(currentId) {
+        const store = this.store;
+        const pending = store.pendingSwitchId;
+        if (!pending || !store.pendingSwitchAt) {
+            return false;
+        }
+        if (pending === currentId) {
+            return false;
+        }
+        if (Date.now() - store.pendingSwitchAt < this.pollMillis()) {
+            return false;
+        }
+        store.cancelSwitch();
+        this.render(false);
+        return true;
     }
 
     /* ---------- 页签集合 ---------- */
@@ -551,13 +643,19 @@ export class TabBar {
         }
         for (let index = 0; index < children.length; index++) {
             const node = children[index];
+            // children 在实机是 HTMLCollection（只含元素、无下标外的数组方法），
+            // 这里只按下标读，不会踩到 slice/forEach 那类坑。
             const current = this.scroller.children[index];
             if (current !== node) {
                 this.scroller.insertBefore(node, current || null);
             }
         }
         while (this.scroller.children.length > children.length) {
-            this.scroller.removeChild(this.scroller.lastElementChild);
+            const last = this.scroller.lastElementChild;
+            if (!last) {
+                break;
+            }
+            this.scroller.removeChild(last);
         }
 
         this.scroller.scrollLeft = scrollLeft;
@@ -956,6 +1054,8 @@ export class TabBar {
         if (!id) {
             return;
         }
+        // 用户自己在原生浮层里换了会话，重启恢复就不该再把人拽回上次那个页签。
+        this.plugin.markRestored();
         this.store.requestSwitch(id);
         this.plugin.openTab(id);
         this.store.markRead(id);

@@ -66,6 +66,7 @@
 | 状态刷新间隔 | 5～60 秒 | 运行状态的轮询间隔 |
 | 页签最大宽度 | 96～260 像素 | 单个页签的最大宽度 |
 | 键盘快捷键 | 开 / 关 | 是否启用全局切换快捷键 |
+| 正文搜索候选上限 | 1～500 | 一次正文搜索最多读多少个会话，默认 60；填非法值会退回默认 |
 
 对话框底部还有「检查兼容性」按钮，点一下会列出面板、顶栏、标题、会话管理按钮、浮层等各层选择器的命中情况，以及最近一轮 `lsSessions` 的返回码与条数，并写入控制台，可一键复制。
 
@@ -115,9 +116,61 @@ git checkout 0.2.2
 
 ## 隐私边界
 
-插件只调用思源本地的 `/api/ai/agent` 接口读写会话元数据（`id`、`title`、时间戳、运行状态），**不读取会话正文，不发起任何外部网络请求**，不写入笔记内容。唯一的持久化是插件自己的 `data/storage/pods/` 存储文件，内容为标签顺序、固定列表、设置项与未读会话 ID。
+插件只调用思源本地的 `/api/ai/agent` 接口，**不发起任何外部网络请求**，不写入笔记内容。
+
+- 页签、固定列表、未读与设置只用到会话元数据（`id`、`title`、时间戳、运行状态），唯一的持久化是插件自己的 `data/storage/petal/siyuan-agent-session-tabs/` 存储文件。
+- 从 0.4.0 起，查找器在关键词达到两个字符时会**按需**调用 `getSession` 读取候选会话的对话正文，用来做正文搜索。输入框占位提示就是这句 **搜索标题和会话内容**，规则本身放在更新日志里说明（单字只搜标题，两个字符以上才连正文一起搜）。正文只取用户提问与助手回答的文字，思考过程、工具调用与工具输出、确认与提问弹窗的载荷都不读。会话内查找条同样不扫思考过程，见更新日志。
+- 正文索引**默认落在本地**：缓存目录是插件自己的 `data/storage/petal/siyuan-agent-session-tabs/agent-session-content-v1/`，一个会话一个文件，只存用户提问与助手回答的文字。它跟插件的其他数据一样位于工作区目录内，因此**会进入思源自己的备份与云同步**；在「标签栏设置」里可以关掉「保留正文索引」，也可以点「清除正文索引」把已经落盘的文件删掉。关掉之后正文只留在内存里，关掉查找器就释放。
+- 单次搜索最多扫描多少个候选**可在设置里调整**（默认 60），运行中的会话不会被主动读取。
+- 账号与密钥类信息一概不读取、不上传。
+
+## 致谢
+
+会话内查找条的形态参考了 [highlight-search](https://github.com/TCOTC/highlight-search)（作者 Jeffrey Chen）。具体借的是两点设计思路，代码全部自己写：
+
+一是**非模态浮层**。着手做这件事之前，查找条是拿思源的 `Dialog` 搭的，结果一打开整片界面就压暗——因为 `.b3-dialog` 铺满窗口，`.b3-dialog__scrim` 是它自带的全屏遮罩。看过 highlight-search 的做法后改成直接挂在 `body` 上的浮层：没有遮罩、不抢焦点、正文照常可读，位置自己算，压不住标签栏和右侧停靠栏。
+
+二是**「全部命中」与「当前命中」分成两档**。所有命中给一个浅色底、当前那处再叠一层深色，切换上下处时只动当前那一档，不重排全部命中。这个两档的划分沿用至今。
+
+没有沿用的是 `CSS Custom Highlight API` 本身。试过那条路——运行时把 `::highlight()` 规则注入 `document.head`，再用 `CSS.highlights` 挂 `Range`，全程不碰正文 DOM，理论上比改 DOM 干净得多。但在本插件的目标节点上实机跑下来，命中计数、跳转、当前项切换全部正常，正文却一个像素都不高亮；同样的无宿主规则在 protyle 的文档正文里是有效的，差别只可能在渲染边界。最后还是回到 `<mark>` 包裹，两条路都写在 0.4.0 更新日志里了。
+
+The in-session find bar follows the shape of [highlight-search](https://github.com/TCOTC/highlight-search) by Jeffrey Chen. Two ideas were borrowed, both at the design level — all the code here is written independently.
+
+First, a **non-modal overlay**. The find bar started life in a SiYuan `Dialog`, which dimmed the entire window on open: `.b3-dialog` spans the viewport and brings `.b3-dialog__scrim` with it. Seeing how highlight-search does it, the bar became a plain element appended to `body`: no scrim, no focus stealing, the message text stays readable, and it positions itself so it can't cover the tab strip or the right dock.
+
+Second, **"all hits" and "current hit" as two tiers**. Every hit gets a light background, the current one adds a stronger layer on top, and stepping through hits only touches the current tier instead of re-rendering all of them. That split is still how it works.
+
+What was *not* carried over is the `CSS Custom Highlight API` itself. That route was tried: inject `::highlight()` rules into `document.head` at runtime, attach `Range` objects through `CSS.highlights`, never touch the message DOM — in theory much cleaner than mutating it. On this plugin's target nodes it reported correct counts, correct jumps and correct current-item switching, yet painted not a single pixel. The same unscoped rules do work on protyle document text, so the difference has to sit at the rendering boundary. The final implementation wraps hits in `<mark>` instead. Both attempts are documented in the 0.4.0 changelog.
 
 ## 更新日志
+
+<div>
+<details open>
+<summary><strong>0.4.0（2026-12-04）</strong></summary>
+<h4>新增</h4>
+<ul>
+<li><strong>查找会话支持搜正文</strong>：不再只看标题。输入两个字以上的关键词时，会按需读取候选会话的对话内容，命中处在条目下方多出一行摘要，并标出是谁说的、命中的字用 <code>&lt;mark&gt;</code> 高亮。结果仍然只打开会话，不会跳到某条消息。</li>
+<li><strong>标题优先的排序</strong>：标题完全相等 &gt; 标题前缀 &gt; 标题包含 &gt; 仅正文命中，正文命中次数最多只加 20 分，不会把标题命中挤到后面；同分按更新时间倒序。</li>
+<li><strong>一边扫一边出结果</strong>：正文读取分批进行（每批 8 个、最多 2 个并发），每批结果到了就补进列表，不用等全部扫完。状态区同时报“正文已扫描 X/Y 个会话”，还会说明读取失败、已跳过的候选数、命中内容是不是可能过时。扫描没结束前不会把空结果写成“没有匹配的会话”。</li>
+<li><strong>重启后页签自动加载</strong>：思源重启后面板总是新建一个空会话，原生不会回到上次那个。以前页签排在那儿但内容空的，得手点一下才加载。现在插件同步完会话列表后会主动切回上次停留的那个页签（没有记录就切第一个），不用再点。已经有人手动切过、或者原生自己已经恢复到位，就不再插手。</li>
+<li><strong>会话内查找默认不搜思考过程</strong>：助手的「思考过程」区块（<code>.agent-chat__msg--thinking</code>，连同里面的“已思考 Ns”标题和一行摘要）整块跳过，不参与扫描、不计数、也不会被包上 <code>&lt;mark&gt;</code>。这一项<strong>没有开关</strong>，是固定的：思考过程通常是长篇推理草稿，混进命中列表会把真正要定位的对话内容挤下去。想找思考过程里的内容，直接在上面那块折叠区里看就行。</li>
+</ul>
+<h4>修复</h4>
+<ul>
+<li><strong>会话内查找打开后整个画面一闪一闪</strong>：查找条原来用 <code>&lt;mark&gt;</code> 包住命中文字，面板轮询重绘时又要先还原再重包，而“还原”和“重包”本身就在改 DOM——挂在正文上的 <code>MutationObserver</code> 会把自己造成的改动也当成“内容变了”，再重算一次，于是每 120 毫秒一轮的拆了重贴停不下来，画面和黄色高亮跟着一起闪。另外每次重算末尾都会滚一次、再给消息加 1.5 秒的背景色脉冲动画。现在包裹期间会置一个 <code>mutating</code> 标志，观察器看到它直接返回，自触发这条链掐断；重算也不滚动，只有点上一处/下一处才滚。</li>
+<li><strong>“在当前会话中查找”点了没反应</strong>：打开查找条要等面板里出现至少一条消息，空会话永远等不到，等满 3 秒就静默放弃，菜单点完像没点过一样。现在换成空会话也能打开（找不到命中就正常显示 0/0），面板压根没开时才失败，并且会明确提示“面板还没打开”；查找条已经开着时再点会提示一句，不再默默无视。等待那几秒也不再一声不响——点下去先弹一条“正在打开查找条”，让等待看得出来。</li>
+<li><strong>“立即刷新”没有反馈</strong>：点了之后界面上一点动静都没有，不知道在跑还是没跑。现在点下去立刻提示“正在刷新”，跑完按完整成功、只同步到一部分、还没准备好、失败四种情况分别提示；只同步到一部分时会写出实际条数，不会让人以为剩下的会话被删了。刷新期间重复点只会提示正在刷新，不会叠加请求。</li>
+</ul>
+<h4>说明</h4>
+<ul>
+<li><strong>正文只读</strong>：正文通过本地 <code>/api/ai/agent/getSession</code> 按需读取，只会用来做搜索，不改会话数据。</li>
+<li><strong>一次只扫有限个候选</strong>：为了不让一次搜索拖爆大工作区，单次扫描的候选数有上限，默认 60，超出的在状态区明说已跳过，缩小筛选范围或多输入几个字可以扫到其他会话。这个上限可以在「标签栏设置」里改（1～500）：机器快、会话标题区分度高的话放宽一点能搜得更全；反过来调小可以更快出结果。只搜索你输入的连续字串，不做分词、不做语义匹配。</li>
+<li><strong>只索引对话文字</strong>：用户提问和助手回答会被索引，思考过程、工具调用与工具输出、确认与提问弹窗的内容不会。拒绝对外发送任何请求，仍然只访问本地接口。</li>
+<li><strong>运行中的会话</strong>：正在跑的会话不会被主动读取；之前缓存过的内容如果已经过时，命中条目会标上“内容可能已更新”。</li>
+<li><strong>正文索引落盘，按需读取</strong>：读取过的会话正文会写到插件自己的存储目录（<code>agent-session-content-v1/</code>），一个会话一个文件，外加一份只含元数据的清单。重开查找器、甚至重启思源之后，第一次正文搜索直接读本地文件，不用再走 <code>getSession</code>。因为这份内容在工作区目录里，会跟着进入思源自己的备份与云同步；不想要就在设置里关掉「保留正文索引」，或点「清除正文索引」立即删除。</li>
+<li><strong>内存占用收紧</strong>：有了磁盘索引之后，内存里的热缓存只是加速层，上限从 50 个会话 / 800 万字符降到 <strong>12 个会话 / 300 万字符</strong>（超出按最近使用淘汰）。磁盘侧最多保留 500 个会话、约 100 万字符，超出的按最近使用删除。两边都是上限，不是每次都占满。</li>
+<li><strong>会话内查找</strong>：从查找器点一条正文命中进入会话后，会自动弹出查找条并预填关键词；也可以从面板的更多菜单点「在当前会话中查找」手动打开——它和上面「查找会话」是两个入口，图标也不同（前者是带加号的放大镜，后者是普通放大镜）。查找条按浏览器页内查找的方式工作：输入框、Aa（区分大小写）、ab（全词匹配）、“2/7”这样的命中计数、上/下一处（回车与 Shift+回车也行）、命中列表、关闭。查找条是<strong>右上角的非模态浮层</strong>，不用思源的对话框，因此打开时界面不会发灰、也不会盖住正文；位置按思源自己的尺寸变量算（顶部工具栏 + 标签栏之下、右侧停靠栏左侧），标签栏和右侧停靠栏都不会被压住。命中文字包进 <code>&lt;mark&gt;</code>，所有命中是浅黄底、当前那处橙底白字加一圈描边；切上/下一处只改当前那条的类名，不重新包裹，正文结构不动。跳转优先滚到命中所在的块而不是整条消息，长消息里也不会滚过去看见一堆无关内容。扫描范围只含用户提问与助手回答的正文，助手回复里的「思考过程」区块整块跳过，不计数也不高亮。</li></ul>
+</details>
 
 <div>
 <details open>
@@ -163,8 +216,7 @@ git checkout 0.2.2
 </ul>
 <h4>新增</h4>
 <ul>
-<li><strong>会话查找器</strong>：「更多」菜单与紧凑模式都能打开，支持标题搜索与「全部／运行中／未读」筛选，方向键选择、Enter 打开、Escape 关闭。单次最多渲染 100 条并显示结果总数，列表不完整时明确提示。选中后走统一切换路径，不会把搜索结果批量塞进标签栏。</li>
-<li><strong>未读持久化与汇总</strong>：未读状态写入存储，重启后恢复；折叠入口上显示未读数量，超过 99 显示 <code>99+</code>。只把「本轮观察到运行中、后续新鲜响应变为非运行中」记成未读，重启不会把历史状态重新解释成「刚完成」。</li>
+<li><strong>会话查找器</strong>：「更多」菜单与紧凑模式都能打开，支持标题搜索、正文搜索（两个字以上，命中处高亮并带一行摘要）与「全部／运行中／未读」筛选，方向键选择、Enter 打开、Escape 关闭。单次最多渲染 100 条并显示结果总数，列表不完整时明确提示。选中后走统一切换路径，不会把搜索结果批量塞进标签栏。</li><li><strong>未读持久化与汇总</strong>：未读状态写入存储，重启后恢复；折叠入口上显示未读数量，超过 99 显示 <code>99+</code>。只把「本轮观察到运行中、后续新鲜响应变为非运行中」记成未读，重启不会把历史状态重新解释成「刚完成」。</li>
 <li><strong>可选完成提醒</strong>：设置里新增「其他会话完成时弹出提示」，默认关闭。开启后在非当前会话完成时弹一条标题提示，不申请系统通知权限、不播声音。</li>
 <li><strong>手动刷新与同步状态</strong>：「更多」菜单加「立即刷新」，诊断里显示最近一次完整同步时间与当前退避间隔。</li>
 <li><strong>全部标为已读</strong>：「更多」菜单与标签右键菜单都提供，只在有未读时出现。</li>

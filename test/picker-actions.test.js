@@ -423,3 +423,69 @@ test("失败的一轮如实返回 error，partial 与 error 分得开", withEnv(
     const partial = await second;
     assert.equal(partial.status, "partial", "拿到一部分但没拿全，算 partial");
 }));
+
+/* ---------- 切换请求过期清理 ---------- */
+
+test("切换请求超过一个轮询周期还没被确认时，自动收掉 pending", withEnv(async () => {
+    const queue = makeQueuedRepository();
+    const {context, store, plugin} = makeContext({
+        repository: queue.repository,
+        sessions: [session(1), session(2)],
+    });
+    const bar = makeBar(context);
+
+    // 面板上确实开着会话 1，detectActiveId 能稳定读到它。
+    // 不能留空：留空时 detectActiveId 会退到「用户点过的请求值」那一档，
+    // 把 pending 自己当成当前会话返回，就绕过了过期判断。
+    store.activeId = "s1";
+    store.lastKnownSessionId = "s1";
+
+    // 用户点了会话 2，但原生那边失败了，插件收不到任何通知。
+    store.requestSwitch("s2");
+    store.pendingSwitchAt = Date.now() - 60 * 1000;
+
+    plugin.settings.pollInterval = 15;
+    bar.resolveActive();
+
+    assert.equal(store.pendingSwitchId, "", "过期的请求要清掉，页签不能一直半透明");
+    assert.equal(store.pendingSwitchAt, 0);
+    assert.equal(store.activeId, "s1", "当前会话还是原来那个");
+}));
+
+test("还没到一个轮询周期时先不动，避免误杀正常切换", withEnv(async () => {
+    const queue = makeQueuedRepository();
+    const {context, store, plugin} = makeContext({
+        repository: queue.repository,
+        sessions: [session(1), session(2)],
+    });
+    const bar = makeBar(context);
+
+    store.activeId = "s1";
+    store.lastKnownSessionId = "s1";
+
+    store.requestSwitch("s2");
+    plugin.settings.pollInterval = 60;
+    bar.resolveActive();
+
+    assert.equal(store.pendingSwitchId, "s2", "刚点下去还在路上，不能马上清掉");
+}));
+
+test("原生已经切到目标会话时，pending 不该被当成过期", withEnv(async () => {
+    const queue = makeQueuedRepository();
+    const {context, store, adapter} = makeContext({
+        repository: queue.repository,
+        sessions: [session(1), session(2)],
+    });
+    const bar = makeBar(context);
+
+    store.activeId = "s1";
+    store.lastKnownSessionId = "s1";
+    store.requestSwitch("s2");
+    store.pendingSwitchAt = Date.now() - 60 * 1000;
+    adapter.instanceSessionId = () => "s2";
+
+    bar.resolveActive();
+
+    assert.equal(store.pendingSwitchId, "", "切换成功了，commitActive 会清掉它");
+    assert.equal(store.activeId, "s2");
+}));

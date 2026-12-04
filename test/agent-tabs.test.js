@@ -360,3 +360,73 @@ test("用例 15：标记已读与全部已读都能清干净", () => {
     assert.equal(store.markAllRead(), 1);
     assert.equal(store.unreadCount(), 0);
 });
+
+test("用例 16：接口把 total 报小时，必须继续翻页，不能提前收工", async () => {
+    const all = Array.from({length: 150}, (_, i) => makeSession(i + 1));
+    const calls = [];
+    const repository = makeRepository(makeFetchPost((url, payload) => {
+        calls.push(payload.page);
+        const start = (payload.page - 1) * 100;
+        return {
+            code: 0,
+            msg: "",
+            data: {
+                sessions: all.slice(start, start + 100),
+                // 故意把 total 报小：实际 150，接口说 100。
+                total: 100,
+                page: payload.page,
+                pageSize: 100,
+            },
+        };
+    }));
+
+    const result = await repository.fetchAll();
+
+    assert.deepEqual(calls, [1, 2], "total 报小也必须把第二页拉回来");
+    assert.equal(result.sessions.length, 150, "150 条一条都不能少");
+    assert.equal(result.endedNaturally, true, "第二页只回来 50 条，是自然到底");
+    // 拿到的比接口说的多，这是一份完整结果，可以放心用它清理页签。
+    assert.equal(result.complete, true);
+});
+
+test("用例 17：total 报大且页数撞上限时，仍然只能算部分结果", async () => {
+    const repository = makeRepository(makeFetchPost((url, payload) => ({
+        code: 0,
+        msg: "",
+        data: {
+            sessions: Array.from({length: 100}, (_, i) => makeSession(payload.page * 1000 + i)),
+            total: 100000,
+            page: payload.page,
+            pageSize: 100,
+        },
+    })));
+
+    const result = await repository.fetchAll();
+
+    assert.equal(result.pages, SESSIONS_MAX_PAGES);
+    assert.equal(result.endedNaturally, false, "是被页数上限拦下的");
+    assert.equal(result.complete, false, "没拉够就绝不能判完整");
+});
+
+test("用例 18：切换请求迟迟没被确认时，cancelSwitch 能把它收掉", () => {
+    const store = new SessionStore();
+    assert.equal(store.pendingSwitchAt, 0);
+
+    store.requestSwitch("abc");
+    assert.equal(store.pendingSwitchId, "abc");
+    assert.ok(store.pendingSwitchAt > 0, "记下请求时间，轮询才判得了是否过期");
+
+    assert.equal(store.cancelSwitch(), true, "确实清掉了一个请求");
+    assert.equal(store.pendingSwitchId, "");
+    assert.equal(store.pendingSwitchAt, 0);
+    assert.equal(store.cancelSwitch(), false, "没有请求时返回 false");
+});
+
+test("用例 19：切换被确认时，pending 与它的时间戳一起清掉", () => {
+    const store = new SessionStore();
+    store.requestSwitch("abc");
+    store.commitActive("abc");
+
+    assert.equal(store.pendingSwitchId, "");
+    assert.equal(store.pendingSwitchAt, 0, "时间戳不能留下脏值");
+});

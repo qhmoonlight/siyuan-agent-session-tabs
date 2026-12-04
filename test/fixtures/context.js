@@ -18,6 +18,8 @@ export function installGlobals() {
         window: globalThis.window,
         Element: globalThis.Element,
         ResizeObserver: globalThis.ResizeObserver,
+        CSS: globalThis.CSS,
+        Highlight: globalThis.Highlight,
     };
     globalThis.document = doc;
     globalThis.window = globalThis;
@@ -42,11 +44,31 @@ export function installGlobals() {
 
         disconnect() {}
     };
+    // CSS Custom Highlight API：查找条主路径靠它挂高亮。
+    // 桩只需要一个 Map 样子的注册表 + 一个记住 Range 的构造函数，
+    // 足够断言「哪几条 Range 被挂上去了」。
+    globalThis.CSS = {
+        highlights: new Map(),
+    };
+    globalThis.Highlight = class {
+        constructor(...ranges) {
+            this.ranges = ranges;
+            this.size = ranges.length;
+            this.type = "highlight";
+        }
+
+        add(range) {
+            this.ranges.push(range);
+            this.size = this.ranges.length;
+        }
+    };
     return () => {
         globalThis.document = previous.document;
         globalThis.window = previous.window;
         globalThis.Element = previous.Element;
         globalThis.ResizeObserver = previous.ResizeObserver;
+        globalThis.CSS = previous.CSS;
+        globalThis.Highlight = previous.Highlight;
         globalThis.getComputedStyle = previousComputed;
     };
 }

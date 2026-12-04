@@ -48,7 +48,8 @@ test("用例 1：页签是真正的 Tab 焦点单元，关闭按钮是独立按�
     assert.equal(items[1].getAttribute("aria-selected"), "false");
 
     // roving tabindex：只有一个页签能被 Tab 键停留。
-    const focusable = items.filter((item) => item.getAttribute("tabindex") === "0");
+    // querySelectorAll 在实机返回 NodeList，没有 filter，先转成数组再筛。
+    const focusable = Array.from(items).filter((item) => item.getAttribute("tabindex") === "0");
     assert.equal(focusable.length, 1, "一组 tab 里只能有一个可聚焦项");
 
     const close = items[0].querySelector(".agent-tabs__close");

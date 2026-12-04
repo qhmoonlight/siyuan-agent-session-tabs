@@ -61,6 +61,12 @@ export const SWITCH_CONFIRM_TIMEOUT = 1600;
 // 存储结构版本。0.2.x 没有这个字段，按 v1 迁移。
 export const SCHEMA_VERSION = 2;
 
+// 正文搜索一次最多扫描多少个候选会话的默认值。
+// 方案只按字符量控制，但真实 getSession 响应里正文占比往往不到 10%
+// （thinking/toolCalls/snapshot 才是大头），几百个会话全扫一遍就是几百 MB
+// 的 JSON 解析。因此这里给一个保守默认值，并开放成设置项让用户按机器调整。
+export const CONTENT_SCAN_LIMIT = 60;
+
 export const DEFAULT_SETTINGS = {
     pollInterval: 15,
     hotkeys: true,
@@ -68,12 +74,40 @@ export const DEFAULT_SETTINGS = {
     // 非当前会话运行结束时是否弹一条思源内提示。默认关闭：
     // 后台会话完成属于"知道就好"，默认弹窗会变成打扰。
     completionToast: false,
+    // 正文搜索的候选上限。跟着设置走而不是写死，因为机器差异很大：
+    // 老机器读一条几 MB 的 getSession 要半秒，快的机器可以多扫一些。
+    contentScanLimit: CONTENT_SCAN_LIMIT,
+    // 是否把正文索引留在本地，默认开启。
+    // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
+    // 代价是正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
+    persistContentIndex: true,
 };
 
 export const SETTINGS_LIMITS = {
     pollInterval: [5, 60],
     maxTabWidth: [96, 260],
+    // 下限不能是 0：0 会让正文搜索直接失效。
+    contentScanLimit: [1, 500],
 };
+
+/**
+ * 把用户填的候选上限规整成一个能用的正整数。
+ *
+ * 设置面板里能打出来的东西都可能是脏的：空字符串、NaN、负数、小数、
+ * 超过上限的巨大数字。这些一律回退到默认值，而不是钳到边界——
+ * 钳边界的后果是用户以为"我填了 9999"，实际悄悄变成 500。
+ */
+export function normalizeContentScanLimit(value) {
+    const number = typeof value === "string" ? Number(value.trim()) : Number(value);
+    const limits = SETTINGS_LIMITS.contentScanLimit;
+    if (!Number.isFinite(number) || !Number.isInteger(number)) {
+        return DEFAULT_SETTINGS.contentScanLimit;
+    }
+    if (number < limits[0] || number > limits[1]) {
+        return DEFAULT_SETTINGS.contentScanLimit;
+    }
+    return number;
+}
 
 /* ---------- 会话查找器 ---------- */
 
@@ -82,6 +116,47 @@ export const SETTINGS_LIMITS = {
 export const PICKER_RENDER_LIMIT = 100;
 // 搜索输入防抖。
 export const PICKER_DEBOUNCE = 120;
+
+/* ---------- 正文搜索 ---------- */
+
+// 正文搜索从第几个字符开始。单字符（尤其「的」「我」这类）会命中几乎全部会话，
+// 触发一轮几乎没有意义的全量读取，所以标题搜索保持单字符可用，正文要两个字。
+export const CONTENT_MIN_QUERY = 2;
+// 正文搜索的防抖。比标题搜索长：标题命中要立刻出现，正文要等用户真的停下来。
+export const CONTENT_DEBOUNCE = 250;
+// 同时最多几个 getSession 在途。真实响应动辄几 MB，并发再高只会互相拖慢。
+export const CONTENT_CONCURRENCY = 2;
+// 每读完多少个候选就让出一次渲染，让渐进结果能画出来。
+export const CONTENT_BATCH = 8;
+// 摘要里命中处前后各保留多少字符。
+export const CONTENT_SNIPPET_PAD = 40;
+// 热缓存上限：会话数与正文字符数，先到者为准，按 LRU 淘汰。
+//
+// 0.4.0 时这里是 50 个会话 / 800 万字符，因为那是唯一的正文来源，
+// 全丢等于下一轮搜索全部重读。有了磁盘索引之后热缓存的角色变了：
+// 它只是「这次会话里搜得快一点」的加速层，缓存没命中还可以读盘，
+// 不必再为了省一次读盘把几十个会话的正文一直摁在内存里。
+// 收紧到 12 个会话 / 300 万字符：够覆盖一次搜索的主要命中，
+// 又能在只有 4GB 内存的机器上留出余量。
+export const CONTENT_CACHE_SESSIONS = 12;
+export const CONTENT_CACHE_CHARS = 3000000;
+// CONTENT_SCAN_LIMIT 定义在上面 DEFAULT_SETTINGS 之前：它既是默认值，
+// 也是「设置项缺失或非法时」的回退值，放一起更不容易改漏。
+
+/* ---------- 正文索引持久化 ---------- */
+
+// 提取规则一改，旧片段就不能再用（角色、切分方式都可能变了），
+// 对不上整批作废重建。这个数字变一次，所有用户的磁盘索引失效一次，
+// 所以只在提取逻辑真的变了时才动它。
+export const CONTENT_PARSER_VERSION = 1;
+// 磁盘预算：字符数与条目数，先到者为准，按最后使用时间淘汰。
+// 100 万字符大约是几百个中等长度的会话正文，落盘在几 MB 量级；
+// 条目数上限防的是"几千个超短会话把目录撑爆"。
+export const CONTENT_DISK_CHARS = 1000000;
+export const CONTENT_DISK_ENTRIES = 500;
+// 落盘时机：正文写入内存后延迟这么久再写盘。
+// 立即写会让一次搜索变成几十次写盘，用户输下一个字的时候磁盘正忙。
+export const CONTENT_SAVE_DELAY = 1500;
 
 /* ---------- 原生浮层定位 ---------- */
 

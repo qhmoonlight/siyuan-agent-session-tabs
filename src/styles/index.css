@@ -539,6 +539,45 @@
     white-space: nowrap;
 }
 
+/* 正文命中摘要：最多两行，超出省略。
+   行数用 -webkit-line-clamp 是因为思源本体就跑在 Chromium 上，
+   桌面端和移动端都是同一个引擎，不需要再为 Gecko 留降级分支。 */
+.agent-tabs-picker__snippet {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    min-width: 0;
+    width: 100%;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--b3-theme-on-surface);
+    opacity: .78;
+    overflow-wrap: anywhere;
+}
+
+.agent-tabs-picker__snippet b {
+    font-weight: 500;
+    opacity: .7;
+}
+
+/* 命中处高亮：用主题色底而不是固定黄色，
+   深色主题下也能看清，且不会和思源的搜索高亮撞色。 */
+.agent-tabs-picker__snippet mark {
+    background: var(--b3-theme-primary-lightest, rgba(53, 120, 246, .22));
+    color: inherit;
+    padding: 0 1px;
+    border-radius: 2px;
+}
+
+.agent-tabs-picker__stale {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--b3-theme-on-surface);
+    opacity: .6;
+    font-style: italic;
+}
+
 .agent-tabs-picker__empty {
     padding: 16px 8px;
     text-align: center;
@@ -563,4 +602,160 @@
     font-size: 11px;
     color: var(--b3-theme-on-surface);
     opacity: .6;
+}
+
+/* ---------- 会话内查找条 ---------- */
+
+/*
+ * 非模态浮层，钉在右上角。
+ *
+ * 不用思源的 Dialog：那是模态的，铺一层全屏 .b3-dialog 再压一个
+ * .b3-dialog__scrim 遮罩（background: var(--b3-mask-background)），
+ * 一打开整个会话界面就发灰，而且高亮画在遮罩底下透不过来。
+ * 这里用 position:fixed 自己定位，不遮正文、不接管焦点。
+ *
+ * top/right 留出面板工具栏的高度：右上角原本有「更多」按钮和一排图标，
+ * 压上去会挡住。z-index 取 30，高于面板内容、低于思源的对话框（100+）。
+ */
+.agent-tabs-find {
+    /*
+     * 定位要同时避开两样东西：顶部那排工具栏 + 会话标签栏，以及右侧停靠栏。
+     * 此前写死 top: 92px / right: 24px，在标签栏较高或右侧开着停靠栏时
+     * 会直接压上去。改用思源自己的尺寸变量：
+     * --b3-ui-toolbar-height 是顶部工具栏，--b3-ui-panel-height 是标签栏那一档，
+     * --b3-dock-right-width 是右侧停靠栏宽度（没开时为 0）。
+     */
+    position: fixed;
+    top: calc(var(--b3-ui-toolbar-height, 32px) + var(--b3-ui-panel-height, 42px) + 8px);
+    right: calc(var(--b3-dock-right-width, 0px) + 16px);
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    box-sizing: border-box;
+    width: min(460px, calc(100vw - 48px));
+    padding: 8px 10px;
+    border: 1px solid var(--b3-border-color);
+    border-radius: var(--b3-border-radius, 6px);
+    background-color: var(--b3-theme-surface, #fff);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
+}
+
+.agent-tabs-find__row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.agent-tabs-find__input {
+    flex: 1 1 160px;
+    min-width: 0;
+}
+
+.agent-tabs-find__toggle,
+.agent-tabs-find__nav {
+    flex-shrink: 0;
+    min-width: 32px;
+    height: 28px;
+    padding: 0 6px;
+    line-height: 1;
+    font-size: 13px;
+}
+
+/* 调成「已开启」时按钮要有明显区别，不然看不出 Aa/ab 生效没有。 */
+.agent-tabs-find__toggle.is-on {
+    background: var(--b3-theme-primary-lightest, rgba(53, 120, 246, .18));
+    border-color: var(--b3-theme-primary);
+    color: var(--b3-theme-primary);
+}
+
+.agent-tabs-find__count {
+    flex-shrink: 0;
+    min-width: 44px;
+    text-align: center;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    opacity: .75;
+}
+
+.agent-tabs-find__list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: min(40vh, 320px);
+    overflow-y: auto;
+    border-top: 1px solid var(--b3-border-color);
+    padding-top: 6px;
+}
+
+.agent-tabs-find__item {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+}
+
+.agent-tabs-find__item:hover {
+    background: var(--b3-list-hover);
+}
+
+.agent-tabs-find__item.is-active {
+    background: var(--b3-theme-primary-lightest, rgba(53, 120, 246, .18));
+}
+
+.agent-tabs-find__item-index {
+    flex-shrink: 0;
+    min-width: 20px;
+    text-align: right;
+    opacity: .55;
+    font-variant-numeric: tabular-nums;
+}
+
+.agent-tabs-find__item-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.agent-tabs-find__item-text b {
+    font-weight: 500;
+    opacity: .7;
+}
+
+.agent-tabs-find__empty {
+    padding: 8px 6px;
+    font-size: 12px;
+    opacity: .6;
+}
+
+/*
+ * 命中标记。
+ *
+ * 回到 DOM 包裹，不用 CSS Custom Highlight API。试过「运行时注入无宿主
+ * ::highlight() 规则 + CSS.highlights 挂 Range」那条路线：实机上命中
+ * 计数正常，但正文一个像素都不高亮——思源自己的文档搜索是靠注入带
+ * .protyle-content 宿主前缀的规则才生效的，无宿主规则在这里画不出来。
+ * 包 <mark> 是任何内核都渲染得出来的，代价是改 DOM，需要在脚本里
+ * 屏蔽「观察到自己改的 DOM」那个自触发循环。
+ *
+ * !important 是必要的：思源基础样式给 mark 也设了背景色，
+ * 不覆盖的话当前项和其它命中看不出区别。
+ */
+.agent-tabs-find__mark {
+    background-color: rgba(255, 213, 0, .55) !important;
+    color: inherit !important;
+    border-radius: 2px;
+    padding: 0;
+}
+
+.agent-tabs-find__mark.is-current {
+    background-color: rgba(255, 122, 0, .85) !important;
+    color: #fff !important;
+    box-shadow: 0 0 0 2px rgba(255, 122, 0, .45);
 }

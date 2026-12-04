@@ -31,11 +31,37 @@ export function formatTime(value) {
 }
 
 /**
+ * 正文命中的摘要行。
+ *
+ * 三段分别转义后再拼 <mark>：正文来自会话内容，可能有任何字符，
+ * 把整段拼成 HTML 再交给浏览器就等于放弃转义。
+ * 首尾的省略号只在真的截断时出现，避免短消息也顶个「…」。
+ */
+export function matchSnippetHtml(match, L) {
+    if (!match || !match.snippet) {
+        return "";
+    }
+    const snippet = match.snippet;
+    const roleLabel = snippet.role === "assistant" ? L.contentRoleAssistant : L.contentRoleUser;
+    const head = snippet.ellipsisStart ? "…" : "";
+    const tail = snippet.ellipsisEnd ? "…" : "";
+    return '<span class="agent-tabs-picker__snippet">' +
+        "<b>" + escapeHtml(roleLabel) + "</b>" +
+        "<span>" + head + escapeHtml(snippet.prefix) +
+        "<mark>" + escapeHtml(snippet.hit) + "</mark>" +
+        escapeHtml(snippet.suffix) + tail + "</span>" +
+        "</span>";
+}
+
+/**
  * 单条结果的 HTML。
  *
  * 结构固定为「标题行 + 元信息行」：0.3.0 把标题、状态、时间排成同一行的三列，
  * 长标题会被另外两列压成省略号。这里标题独占一行且允许完整换行，
  * 状态与时间退到第二行，不再互相挤压。
+ *
+ * options.match 为可选：有正文命中时在最下面补一行摘要，没有就完全不变，
+ * 所以只靠标题命中时的条目结构与 0.3.2 一致。
  */
 export function pickerItemHtml(options) {
     const session = options.session;
@@ -60,10 +86,16 @@ export function pickerItemHtml(options) {
     if (time) {
         meta.push('<span class="agent-tabs-picker__time">' + escapeHtml(time) + "</span>");
     }
+    if (options.stale && options.match) {
+        // 正文缓存比列表元数据旧：命中照常显示，但要说清"可能已经变了"，
+        // 否则用户会以为搜到的是最新内容。
+        meta.push('<span class="agent-tabs-picker__stale">' + escapeHtml(L.contentStale) + "</span>");
+    }
     return '<div class="agent-tabs-picker__item' + (options.index === options.activeIndex ? " is-active" : "") + '"' +
         ' role="option" aria-selected="' + (options.index === options.activeIndex) + '"' +
         ' data-id="' + escapeHtml(session.id) + '" data-index="' + options.index + '">' +
         '<span class="agent-tabs-picker__title">' + escapeHtml(title) + "</span>" +
         (meta.length > 0 ? '<span class="agent-tabs-picker__meta">' + meta.join("") + "</span>" : "") +
+        matchSnippetHtml(options.match, L) +
         "</div>";
 }

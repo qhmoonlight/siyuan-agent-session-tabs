@@ -33,6 +33,9 @@ export function createSessionRepository(request, isAlive) {
         let msg = "";
         let endedNaturally = false;
         let stoppedEarly = false;
+        // 最后一页实际拿回多少条。判断「是不是末页」要靠它，不能只看 total：
+        // total 报小的时候，靠数量比会在中途误判到底。
+        let lastPageSize = 0;
 
         for (let page = 1; page <= SESSIONS_MAX_PAGES; page++) {
             if (!alive()) {
@@ -40,7 +43,6 @@ export function createSessionRepository(request, isAlive) {
                 break;
             }
             let response = null;
-            let failed = false;
             for (let attempt = 0; attempt <= SESSIONS_PAGE_RETRY; attempt++) {
                 if (!alive()) {
                     stoppedEarly = true;
@@ -59,7 +61,6 @@ export function createSessionRepository(request, isAlive) {
                 if (response && response.ok) {
                     break;
                 }
-                failed = true;
                 if (attempt < SESSIONS_PAGE_RETRY) {
                     await sleep(120 * (attempt + 1));
                     if (!alive()) {
@@ -77,12 +78,10 @@ export function createSessionRepository(request, isAlive) {
                 stoppedEarly = true;
                 break;
             }
-            if (failed) {
-                code = 0;
-            }
             pages = page;
             const data = response.data || {};
             const list = Array.isArray(data.sessions) ? data.sessions : [];
+            lastPageSize = list.length;
             // total 是 0 也要认，那代表「会话被删光了」，是有效信息，不是「没给」。
             const reported = Number(data.total);
             if (Number.isFinite(reported) && reported >= 0) {
@@ -97,17 +96,28 @@ export function createSessionRepository(request, isAlive) {
                     added++;
                 }
             }
-            // total 未知、本页为空、或本页没有带来新条目，都说明已经到底。
-            if (!list.length || !added || (hasTotal && collected.size >= total)) {
+            // 本页为空、没有带来新条目、或者「没拿满一页且 total 不再要求更多」，
+            // 都说明已经到底。
+            //
+            // 这里刻意不再拿 collected.size 和 total 直接比：total 由接口给出，可能比实际少。
+            // 一比就会在还有下一页的时候提前收工，把剩下的会话当成「已删除」清掉。
+            // 「没拿满一页」是更可靠的末页信号，由接口实际返回的条数决定；
+            // 但如果接口自己说还有（collected.size < total），不满页只能算接口异常，
+            // 继续翻页直到空页或撞上页数上限，绝不因此判定完整。
+            const shortPage = lastPageSize < SESSIONS_PAGE_SIZE;
+            const totalSatisfied = !hasTotal || collected.size >= total;
+            if (!list.length || !added || (shortPage && totalSatisfied)) {
                 endedNaturally = true;
                 break;
             }
         }
 
         const sessions = Array.from(collected.values());
-        // 有 total 就按数量比；没有 total 时必须确认是自然到底，
-        // 撞上页数上限或中途失败都只能算部分结果。
-        const complete = hasTotal ? sessions.length >= total : endedNaturally;
+        // 判完整要同时满足两件事：
+        // 1. 是自然到底（空页 / 没有新条目 / 没拿满一页且 total 已满足），不是撞上限或被打断；
+        // 2. 接口给了 total 的话，拿到的条数不能少于它。
+        // 只在 total 可信时才承认「完整」，否则上层会把没拉到的会话当成已删除清掉。
+        const complete = endedNaturally && (!hasTotal || sessions.length >= total);
         return {
             sessions,
             total: hasTotal ? total : sessions.length,

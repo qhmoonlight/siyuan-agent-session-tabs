@@ -20,6 +20,7 @@ const FALLBACK_LABELS = {
     maxTabWidth: "页签最大宽度（像素）",
     hotkeys: "启用键盘快捷键",
     completionToast: "其他会话完成时弹出提示",
+    contentScanLimit: "正文搜索候选上限",
     close: "关闭",
     rename: "重命名",
     remove: "删除会话",
@@ -68,7 +69,7 @@ const FALLBACK_LABELS = {
     // 会话查找器
     picker: "查找会话",
     pickerTitle: "查找会话",
-    pickerPlaceholder: "输入会话标题搜索…",
+    pickerPlaceholder: "搜索标题和会话内容",
     pickerEmpty: "没有匹配的会话",
     pickerAll: "全部",
     pickerRunning: "运行中",
@@ -91,6 +92,22 @@ const FALLBACK_LABELS = {
     // 不能都落成「没有匹配的会话」。
     pickerRefreshPartial: "已更新，但列表不完整",
     pickerRefreshFailed: "刷新失败，下面是已有结果",
+    // 正文搜索。措辞要和「没有匹配」区分开：
+    // 扫描没结束时给的是过程说明，不是结论。
+    contentSearching: "没有标题匹配，正文仍在检索…",
+    contentScanning: "正文已扫描 ${done}/${total} 个会话",
+    contentScanFailed: "${count} 个会话读取失败",
+    contentScanLimited: "候选超过 ${limit} 个，其余已跳过",
+    contentScanStale: "${count} 条是旧内容",
+    contentStale: "内容可能已更新",
+    contentRoleUser: "我：",
+    contentRoleAssistant: "助手：",
+    persistContentIndex: "保留正文索引",
+    contentClearIndex: "清除正文索引",
+    contentClearTitle: "清除正文索引",
+    contentClearConfirm: "清除后需要重新扫描会话正文，确定继续？",
+    contentCleared: "已清除",
+    contentClearFailed: "清除失败",
 
     // 未读与完成提醒
     unreadCount: "${count} 个未读",
@@ -113,6 +130,25 @@ const FALLBACK_LABELS = {
     tabPinned: "已固定",
     switchTabs: "切换会话页签",
     keyboardHint: "方向键切换，Enter 打开，Shift+F10 打开菜单",
+
+    // 会话内查找条
+    findTitle: "在会话里查找",
+    findInSession: "在当前会话中查找",
+    findOpening: "正在打开查找条…",
+    findPlaceholder: "输入要定位的文字",
+    findCaseSensitive: "区分大小写",
+    findWholeWord: "全词匹配",
+    findPrev: "上一处",
+    findNext: "下一处",
+    findList: "命中列表",
+    findClose: "关闭",
+    findEmpty: "正文里没有找到",
+    findAlreadyOpen: "查找条已经开着了",
+
+    // 手动刷新的结果反馈
+    refreshPartial: "只同步到 ${count} 个会话，可能不完整",
+    refreshAborted: "标签栏还没准备好，请稍后再试",
+    refreshFailed: "刷新失败，请稍后再试",
 };
 
 export {FALLBACK_LABELS};

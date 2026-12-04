@@ -13,6 +13,8 @@ import {Plugin, Menu, Dialog, showMessage, fetchPost} from "siyuan";
 
 import {
     API,
+    CONTENT_DISK_CHARS,
+    CONTENT_DISK_ENTRIES,
     DEFAULT_SETTINGS,
     MAX_RETRY,
     MENU_BTN_SELECTOR,
@@ -23,15 +25,21 @@ import {
 } from "./constants.js";
 import {createRequester} from "./api/request.js";
 import {createSessionRepository} from "./api/session-repository.js";
+import {createContentRepository} from "./api/content-repository.js";
+import {createContentIndex} from "./search/content-index.js";
+import {createContentIndexStorage} from "./state/content-index-storage.js";
 import {createAgentPanelAdapter, ADAPTER_FAIL} from "./native/agent-panel-adapter.js";
 import {SwitchCoordinator} from "./native/switch-coordinator.js";
 import {SessionStore} from "./state/store.js";
 import {createStorage} from "./state/storage.js";
+import {restoreStateOf} from "./state/restore.js";
 import {TabBar} from "./ui/tab-bar.js";
 import {openSessionPicker} from "./ui/session-picker.js";
+import {openFindBar} from "./ui/find-bar.js";
+import {refreshFeedbackOf} from "./ui/refresh-feedback.js";
 import {openSettingsDialog} from "./ui/settings.js";
 import {FALLBACK_LABELS} from "./utils/labels.js";
-import {escapeHtml} from "./utils/dom.js";
+import {escapeHtml, sleep} from "./utils/dom.js";
 
 /* 构建时由 esbuild 用 plugin.json 的版本号替换，源码里不再手写版本。 */
 const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ !== "undefined" ? __PLUGIN_VERSION__ : "0.0.0-dev";
@@ -53,16 +61,36 @@ export default class AgentSessionTabs extends Plugin {
         this.saveChain = Promise.resolve();
         this.pinLocks = new Map();
         this.pickerOpen = false;
+        this.findBar = null;
         this.managerPromise = null;
         this.lastManagerResult = null;
 
         this.settings = Object.assign({}, DEFAULT_SETTINGS);
-        this.state = {pins: [], openTabs: [], initialized: false};
+        this.state = {pins: [], openTabs: [], activeTabId: "", initialized: false};
 
         this.store = new SessionStore();
         this.requester = createRequester(fetchPost);
         this.repository = createSessionRepository(this.requester, () => this.isAlive());
         this.storage = createStorage(this);
+        // 正文索引是插件级的：跨多次打开查找器复用缓存，关掉查找器不销毁它。
+        // 它自己管并发和预算，查找器只管拿来用。
+        this.contentStorage = createContentIndexStorage({
+            plugin: this,
+            isAlive: () => this.isAlive(),
+            warn: (key, ...args) => this.warn("content-" + key, ...args),
+            budgetChars: CONTENT_DISK_CHARS,
+            budgetEntries: CONTENT_DISK_ENTRIES,
+        });
+        this.contentIndex = createContentIndex({
+            repository: createContentRepository(this.requester, () => this.isAlive()),
+            storage: this.contentStorage,
+            // 传函数而不是值：设置面板改完立刻生效，不用重载插件。
+            // 关掉之后既不再读盘也不再写盘，但已经攒着的那批会先落盘再停。
+            persist: () => this.settings.persistContentIndex,
+            isAlive: () => this.isAlive(),
+            warn: (key, ...args) => this.warn("content-" + key, ...args),
+            scanLimit: () => this.settings.contentScanLimit,
+        });
 
         this.adapter = createAgentPanelAdapter({
             getPanel: () => this.panelElement(),
@@ -84,6 +112,8 @@ export default class AgentSessionTabs extends Plugin {
             },
             onCommit: (id) => {
                 this.openTab(id);
+                // 用户（或原生）已经自己切过了，重启恢复就别再插一手把人拽走。
+                this.markRestored();
                 this.queueSave(true);
                 if (this.tabBar) {
                     this.tabBar.render(true);
@@ -139,6 +169,18 @@ export default class AgentSessionTabs extends Plugin {
         if (this.tabBar) {
             this.tabBar.destroy();
             this.tabBar = null;
+        }
+        if (this.findBar) {
+            // 查找条挂着 CSS 高亮与 MutationObserver，卸载前必须摘掉。
+            const bar = this.findBar;
+            this.findBar = null;
+            bar.destroy();
+        }
+        if (this.contentIndex) {
+            // 卸载后不能再有回调往 UI 写；已发出的 HTTP 请求收不回来，
+            // 但结果会被丢弃，不会渲染到任何地方。
+            this.contentIndex.dispose();
+            this.contentIndex = null;
         }
         this.unbindHotkeys();
     }
@@ -210,6 +252,7 @@ export default class AgentSessionTabs extends Plugin {
             this.settings = data.settings;
             this.state.pins = data.pins;
             this.state.openTabs = data.openTabs;
+            this.state.activeTabId = data.activeTabId;
             this.state.initialized = data.initialized;
             this.store.restoreUnread(data.unread);
         } catch (error) {
@@ -223,6 +266,7 @@ export default class AgentSessionTabs extends Plugin {
             settings: this.settings,
             pins: this.state.pins,
             openTabs: this.state.openTabs,
+            activeTabId: this.state.activeTabId,
             initialized: this.state.initialized,
             unread: this.store.unreadSnapshot(),
         };
@@ -283,6 +327,16 @@ export default class AgentSessionTabs extends Plugin {
         }
     }
 
+    /**
+     * 关闭重启恢复：用户或原生已经自己切换过了。
+     *
+     * 恢复的目标是「上次停在的那个页签」。一旦有人手动切到别处，
+     * 再去按磁盘上的旧记录切回来就是跟用户抢控制权，所以这里一次性关死。
+     */
+    markRestored() {
+        restoreStateOf(this).done = true;
+    }
+
     /* ---------- 页签集合 ---------- */
 
     isPinned(id) {
@@ -314,6 +368,22 @@ export default class AgentSessionTabs extends Plugin {
         if (!this.isOpen(id)) {
             this.state.openTabs.push(id);
         }
+        this.setActiveTab(id);
+    }
+
+    /**
+     * 记住「当前停在哪个页签」。
+     *
+     * 只为了重启后知道先恢复哪一个：openTabs 只保序，不保「停在哪」。
+     * 不写盘也不发通知，保存交给调用方原来的 queueSave。
+     */
+    setActiveTab(id) {
+        const next = String(id || "");
+        if (this.state.activeTabId === next) {
+            return false;
+        }
+        this.state.activeTabId = next;
+        return true;
     }
 
     closeTab(id) {
@@ -322,6 +392,10 @@ export default class AgentSessionTabs extends Plugin {
             return false;
         }
         this.state.openTabs.splice(index, 1);
+        if (this.state.activeTabId === id) {
+            // 关掉的正是当前页签：交给下一次同步去挑，别让重启时指向一个不存在的会话。
+            this.state.activeTabId = "";
+        }
         return true;
     }
 
@@ -600,9 +674,17 @@ export default class AgentSessionTabs extends Plugin {
             click: () => this.openPicker(),
         });
         menu.addItem({
+            // 和上面「查找会话」的 iconSearch 区分开：那是跨会话找标题，
+            // 这个是钻进当前会话正文里定位。iconZoomIn 放大镜带加号，
+            // 两个入口一眼能分辨。
+            icon: "iconZoomIn",
+            label: L.findInSession,
+            click: () => void this.openFindFromMenu(),
+        });
+        menu.addItem({
             icon: "iconRefresh",
             label: L.refreshNow,
-            click: () => void this.refreshNow(),
+            click: () => void this.refreshFromMenu(),
         });
         if (this.store.unreadCount() > 0) {
             menu.addItem({
@@ -927,14 +1009,148 @@ export default class AgentSessionTabs extends Plugin {
         const dialog = openSessionPicker({
             plugin: this,
             store: this.store,
+            contentIndex: this.contentIndex,
             switchTo: (id) => this.switchTo(id),
             openManager: (id, options) => this.openManager(id, options),
+            openFind: (options) => this.openFind(options),
         });
         const originalDestroy = dialog.destroy.bind(dialog);
         dialog.destroy = () => {
             this.pickerOpen = false;
             return originalDestroy();
         };
+    }
+
+    /**
+     * 在会话正文里打开查找条。
+     *
+     * 从查找器带关键词进来时，切换是异步的：会话内容要等原生面板渲染完才有。
+     * 这里不猜时间，轮询等「面板里出现了目标会话的消息容器」再开条。
+     *
+     * 返回 true 表示查找条已经打开。返回 false 只有两种原因：面板根本没开，
+     * 或者已经开着一个了 —— 调用方据此给用户说清是哪一种，不能静默失败。
+     */
+    async openFind(options) {
+        if (!this.isAlive()) {
+            return false;
+        }
+        if (this.findBar) {
+            return false;
+        }
+        const keyword = String((options && options.keyword) || "");
+        const panel = await this.waitForChartedPanel(options && options.after);
+        if (!panel) {
+            return false;
+        }
+        this.findBar = openFindBar({
+            plugin: this,
+            panel,
+            keyword,
+            onClose: () => {
+                this.findBar = null;
+            },
+        });
+        return true;
+    }
+
+    /**
+     * 等原生面板进入可查找的状态。
+     *
+     * 有 after 这个 Promise 就先等它（切换完成），再等容器里出现消息。
+     * 每 100ms 看一次，最多 3 秒。
+     *
+     * 关键是最后那一档兜底：等满 3 秒还没消息，只要面板和消息容器都在，
+     * 仍然把面板交出去 —— 空会话本来就一条消息都没有，此时「找不到关键字」
+     * 是正确结果；此前这里一律返回 null，用户在空会话里点菜单会毫无反应。
+     * 面板本身不在，才真的返回 null。
+     */
+    async waitForChartedPanel(after) {
+        if (after) {
+            try {
+                await after;
+            } catch (error) {
+                // 切换失败也要继续判断：面板里可能已经有内容了。
+            }
+        }
+        const deadline = Date.now() + 3000;
+        let fallback = null;
+        while (Date.now() < deadline && this.isAlive()) {
+            const panel = this.panelElement();
+            const messages = panel && panel.querySelector(".agent-chat__messages");
+            if (messages) {
+                if (messages.querySelector(".agent-chat__msg")) {
+                    return panel;
+                }
+                fallback = panel;
+            }
+            await sleep(100);
+        }
+        return fallback;
+    }
+
+    /**
+     * 菜单里的「在会话里查找」。
+     *
+     * openFind 是给查找器（带关键词、带切换 Promise）用的通用入口，
+     * 失败时只能返回 false，因为它不知道调用方是谁。菜单这一侧必须
+     * 有可见反馈：面板没开、面板里还没有消息，都是用户点完「什么都没
+     * 发生」的典型场景，此前就是这样静默失败的。
+     */
+    async openFindFromMenu() {
+        if (!this.isAlive()) {
+            return;
+        }
+        if (this.findBar) {
+            showMessage(this.L.findAlreadyOpen, 3000);
+            return;
+        }
+        // waitForChartedPanel 最长会等 3 秒（空会话要等满 timeout 才走兜底）。
+        // 这 3 秒里界面上一点动静都没有，用户会以为点击没生效、接着再点一次。
+        // 先给一条即时提示，把这段等待明确出来。
+        showMessage(this.L.findOpening, 2000);
+        const done = await this.openFind({});
+        if (!done && this.isAlive()) {
+            showMessage(this.L.panelNotOpen, 4000, "error");
+        }
+    }
+
+    /**
+     * 菜单里的「立即刷新」。
+     *
+     * refreshNow 有返回值但此前没人消费，点完界面上一点动静都没有。
+     * 这里做三件事：立刻提示「正在刷新」、跑完按 status 报结果、
+     * 异常兜住也报出来——用户必须知道这一下到底成没成。
+     */
+    async refreshFromMenu() {
+        if (!this.isAlive()) {
+            return;
+        }
+        if (this.refreshPending) {
+            showMessage(this.L.refreshing, 2000);
+            return;
+        }
+        this.refreshPending = true;
+        showMessage(this.L.refreshing, 4000);
+        let result = null;
+        try {
+            result = await this.refreshNow();
+        } catch (error) {
+            if (this.isAlive()) {
+                this.warn("menu-refresh", "手动刷新抛错：" +
+                    String((error && error.message) || error).slice(0, 160));
+            }
+        }
+        this.refreshPending = false;
+        if (!this.isAlive()) {
+            return;
+        }
+        // 抛错时 result 仍是 null，refreshFeedbackOf 会按失败报，不会误报成功。
+        const feedback = refreshFeedbackOf(result, this.L);
+        if (feedback.kind) {
+            showMessage(feedback.text, feedback.duration, feedback.kind);
+        } else {
+            showMessage(feedback.text, feedback.duration);
+        }
     }
 
     openSettings() {
@@ -1133,7 +1349,7 @@ export default class AgentSessionTabs extends Plugin {
         const completeAt = this.store.lastCompleteAt;
         if (completeAt) {
             const ago = Math.max(0, Math.round((Date.now() - completeAt) / 1000));
-            add(L.diagLastSuccess, ago < 60 ? L.syncJustNow.replace("", "")
+            add(L.diagLastSuccess, ago < 60 ? L.syncJustNow
                 : L.syncMinutesAgo.replace("${count}", String(Math.round(ago / 60))),
                 ago < 300 ? "ok" : "warn");
         } else {
