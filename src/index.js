@@ -13,6 +13,7 @@ import {Plugin, Menu, Dialog, showMessage, fetchPost} from "siyuan";
 
 import {
     API,
+    COMPLETION_NOTIFY_MODES,
     CONTENT_DISK_CHARS,
     CONTENT_DISK_ENTRIES,
     DEFAULT_SETTINGS,
@@ -40,6 +41,7 @@ import {refreshFeedbackOf} from "./ui/refresh-feedback.js";
 import {openSettingsDialog} from "./ui/settings.js";
 import {FALLBACK_LABELS} from "./utils/labels.js";
 import {escapeHtml, sleep} from "./utils/dom.js";
+import {showSystemNotification} from "./utils/notify.js";
 
 /* 构建时由 esbuild 用 plugin.json 的版本号替换，源码里不再手写版本。 */
 const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ !== "undefined" ? __PLUGIN_VERSION__ : "0.0.0-dev";
@@ -564,13 +566,29 @@ export default class AgentSessionTabs extends Plugin {
     }
 
     /**
-     * 一轮同步结束后处理「完成提醒」：只在设置开启、且该会话不是当前会话时提示。
+     * 一轮同步结束后处理「完成提醒」。
+     *
+     * 先把本轮完成的会话取走再判断开关：关掉提醒时也要清掉记录，
+     * 否则以后重新打开会把很久以前完成的会话一次性提醒出来。
+     * - off：不提醒；
+     * - system：后台（页面隐藏或面板不可见）发系统通知，发送失败回退思源内提示；
+     *   前台只用思源内提示，避免用户正看着时再弹一次系统通知；
+     * - toast：只用思源内提示。
      */
     afterSync() {
-        if (!this.settings.completionToast) {
+        const fresh = this.store.takeCompleted();
+        if (fresh.length === 0) {
             return;
         }
-        const fresh = this.store.takeCompleted();
+        const mode = COMPLETION_NOTIFY_MODES.includes(this.settings.completionNotify)
+            ? this.settings.completionNotify
+            : DEFAULT_SETTINGS.completionNotify;
+        if (mode === "off") {
+            return;
+        }
+        const foreground = this.tabBar && typeof this.tabBar.isForeground === "function"
+            ? this.tabBar.isForeground()
+            : (typeof document !== "undefined" && document.visibilityState === "visible");
         for (const id of fresh) {
             if (id === this.store.activeId) {
                 continue;
@@ -579,7 +597,21 @@ export default class AgentSessionTabs extends Plugin {
             if (!session) {
                 continue;
             }
-            showMessage(this.L.completedToast.replace("${title}", session.title || this.L.untitled), 4000);
+            const text = this.L.completedToast.replace("${title}", session.title || this.L.untitled);
+            if (mode === "system" && !foreground) {
+                const shown = showSystemNotification({
+                    title: "Agent Session Tabs",
+                    body: text,
+                    tag: "agent-tabs-" + id,
+                    onClick: () => {
+                        void this.switchTo(id);
+                    },
+                });
+                if (shown) {
+                    continue;
+                }
+            }
+            showMessage(text, 4000);
         }
     }
 

@@ -60,6 +60,33 @@ function isPlainObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * 字符串按 UTF-8 编码后的字节数。
+ *
+ * 设置页要显示索引占用空间，而索引文件是 UTF-8 的 JSON：
+ * 中文一个字 3 字节，直接拿字符串 length 当大小会少算三分之二。
+ * 不用 TextEncoder / Blob 是为了在测试桩与各种渲染进程里都能跑。
+ */
+export function utf8Bytes(text) {
+    let bytes = 0;
+    const value = String(text);
+    for (let index = 0; index < value.length; index++) {
+        const code = value.charCodeAt(index);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+            // 代理对合起来是一个 4 字节的码位，低半区跳过。
+            bytes += 4;
+            index++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
 function sanitizeSegments(raw) {
     if (!Array.isArray(raw)) {
         return [];
@@ -95,7 +122,7 @@ function textChars(segments) {
  * parserVersion 对不上时整批作废——提取规则变了，旧片段就不能再用。
  */
 export function parseManifest(raw) {
-    const empty = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0};
+    const empty = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
     if (!isPlainObject(raw)) {
         return empty;
     }
@@ -104,6 +131,7 @@ export function parseManifest(raw) {
     }
     const entries = [];
     let chars = 0;
+    let bytes = 0;
     const list = Array.isArray(raw.entries) ? raw.entries : [];
     for (const item of list) {
         if (!isPlainObject(item)) {
@@ -114,6 +142,7 @@ export function parseManifest(raw) {
             continue;
         }
         const charCount = Number(item.chars);
+        const byteCount = Number(item.bytes);
         const entry = {
             id,
             updatedAt: Number(item.updatedAt) || 0,
@@ -121,11 +150,14 @@ export function parseManifest(raw) {
             chars: Number.isFinite(charCount) && charCount > 0 ? charCount : 0,
             segments: Number(item.segments) || 0,
             lastUsed: Number(item.lastUsed) || 0,
+            // 0.4.0 写出的清单没有 bytes，先记 0，第一次读占用时再补算。
+            bytes: Number.isFinite(byteCount) && byteCount > 0 ? byteCount : 0,
         };
         chars += entry.chars;
+        bytes += entry.bytes;
         entries.push(entry);
     }
-    return {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars};
+    return {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars, bytes};
 }
 
 /**
@@ -148,7 +180,7 @@ export function createContentIndexStorage(options) {
     const budgetEntries = Number(options.budgetEntries) > 0 ? Number(options.budgetEntries) : 0;
 
     /** 清单在内存里的副本：省得每读一个条目都重读整份清单。 */
-    let manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0};
+    let manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
     let manifestLoaded = false;
     /** 写队列：同一个 id 的写要串行，不同 id 之间不需要。 */
     const writeChain = new Map();
@@ -164,7 +196,7 @@ export function createContentIndexStorage(options) {
             manifest = parseManifest(raw);
         } catch (error) {
             // 文件不存在是最常见的情况（第一次用），不该刷警告。
-            manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0};
+            manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
         }
         return manifest;
     }
@@ -181,6 +213,10 @@ export function createContentIndexStorage(options) {
         manifest.chars -= manifest.entries[index].chars;
         if (manifest.chars < 0) {
             manifest.chars = 0;
+        }
+        manifest.bytes -= manifest.entries[index].bytes || 0;
+        if (manifest.bytes < 0) {
+            manifest.bytes = 0;
         }
         manifest.entries.splice(index, 1);
         return true;
@@ -209,6 +245,7 @@ export function createContentIndexStorage(options) {
                 schemaVersion: 1,
                 parserVersion: CONTENT_PARSER_VERSION,
                 chars: manifest.chars,
+                bytes: manifest.bytes,
                 entries: manifest.entries,
             });
             return true;
@@ -285,17 +322,20 @@ export function createContentIndexStorage(options) {
                 return false;
             }
             const chars = textChars(segments);
+            const record = {
+                schemaVersion: 1,
+                parserVersion: CONTENT_PARSER_VERSION,
+                id,
+                updatedAt: Number(entry.updatedAt) || 0,
+                revision: Number(entry.revision) || 0,
+                chars,
+                segments,
+            };
+            // 记录写入文件后的 UTF-8 字节数：设置页的占用空间直接累加它。
+            const bytes = utf8Bytes(JSON.stringify(record));
             const ok = await (async () => {
                 try {
-                    await plugin.saveData(entryPath(id), {
-                        schemaVersion: 1,
-                        parserVersion: CONTENT_PARSER_VERSION,
-                        id,
-                        updatedAt: Number(entry.updatedAt) || 0,
-                        revision: Number(entry.revision) || 0,
-                        chars,
-                        segments,
-                    });
+                    await plugin.saveData(entryPath(id), record);
                     return true;
                 } catch (error) {
                     warn("content-index-write", "写入正文索引条目失败：" +
@@ -314,8 +354,10 @@ export function createContentIndexStorage(options) {
                 chars,
                 segments: segments.length,
                 lastUsed: Date.now(),
+                bytes,
             });
             loaded.chars += chars;
+            loaded.bytes += bytes;
             await writeManifest();
             await trim();
             return true;
@@ -361,7 +403,7 @@ export function createContentIndexStorage(options) {
                 // 单个条目删不掉不阻塞其余条目。
             }
         }
-        manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0};
+        manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
         try {
             await plugin.removeData(CONTENT_MANIFEST_NAME);
         } catch (error) {
@@ -377,6 +419,51 @@ export function createContentIndexStorage(options) {
         return loaded.entries.slice();
     }
 
+    /**
+     * 磁盘上正文索引的占用情况（条数、字符数、字节数），设置面板用。
+     *
+     * 0.4.0 的清单没有 bytes：第一次读占用时逐条读文件补算并写回，
+     * 以后打开设置就只读清单。读不到的条目（被外部删了）不计字节，条数照算。
+     * 返回的 totalBytes 含清单文件本身的估算大小，用来显示「约多少」。
+     */
+    async function diskStats() {
+        const loaded = await readManifest();
+        let repaired = false;
+        for (const entry of loaded.entries) {
+            if (entry.bytes > 0 || entry.chars <= 0) {
+                continue;
+            }
+            try {
+                const raw = await plugin.loadData(entryPath(entry.id));
+                if (!isPlainObject(raw)) {
+                    continue;
+                }
+                entry.bytes = utf8Bytes(JSON.stringify(raw));
+                loaded.bytes += entry.bytes;
+                repaired = true;
+            } catch (error) {
+                // 文件不存在：占用里不计它，元数据留给正常的读路径去清理。
+            }
+        }
+        if (repaired) {
+            await writeManifest();
+        }
+        const manifestBytes = utf8Bytes(JSON.stringify({
+            schemaVersion: 1,
+            parserVersion: CONTENT_PARSER_VERSION,
+            chars: loaded.chars,
+            bytes: loaded.bytes,
+            entries: loaded.entries,
+        }));
+        return {
+            entries: loaded.entries.length,
+            chars: loaded.chars,
+            bytes: loaded.bytes,
+            totalBytes: loaded.bytes + manifestBytes,
+            loaded: manifestLoaded,
+        };
+    }
+
     function dispose() {
         disposed = true;
         writeChain.clear();
@@ -388,8 +475,9 @@ export function createContentIndexStorage(options) {
         remove: removeEntry,
         clear,
         listMeta,
+        diskStats,
         dispose,
         /** 测试与诊断用。 */
-        stats: () => ({entries: manifest.entries.length, chars: manifest.chars, loaded: manifestLoaded}),
+        stats: () => ({entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded}),
     };
 }

@@ -8,6 +8,8 @@
  * 这样状态点刷新不会导致焦点丢失、也不会整行闪一下。
  */
 import {
+    BACKGROUND_BACKOFF_STEPS,
+    BACKGROUND_POLL_INTERVAL,
     COMPACT_WIDTH,
     HEADER_SELECTOR,
     POLL_BACKOFF_STEPS,
@@ -78,6 +80,21 @@ export class TabBar {
 
     get settings() {
         return this.plugin.settings;
+    }
+
+    /** 页面可见、面板也在屏幕上：用户此刻看得到标签栏。 */
+    isForeground() {
+        return typeof document !== "undefined" && document.visibilityState === "visible" &&
+            !!this.panel && this.panel.isConnected && this.panel.clientWidth > 0;
+    }
+
+    /**
+     * 是否还有「已经观察到运行中」的会话。
+     * 后台只为它们保底轮询；没有就不排下一次，等页面重新可见时再恢复。
+     */
+    hasRunningSessions() {
+        const sessions = this.store && Array.isArray(this.store.sessions) ? this.store.sessions : [];
+        return sessions.some((session) => !!(session && session.agentRunning));
     }
 
     /* ---------- 生命周期 ---------- */
@@ -209,6 +226,10 @@ export class TabBar {
         }
         this.stopPolling();
         const wait = typeof delay === "number" ? delay : this.pollMillis();
+        // pollMillis 返回 null：后台且没有运行中的会话，不需要再轮询。
+        if (wait === null) {
+            return;
+        }
         this.timer = window.setTimeout(() => {
             this.timer = 0;
             void this.tick();
@@ -217,6 +238,20 @@ export class TabBar {
 
     pollMillis() {
         const base = clamp(Number(this.settings.pollInterval) || 15, 5, 60) * 1000;
+        if (!this.isForeground()) {
+            // 后台不能按前台频率刷，也不能完全不刷：只对运行中的会话保底检测完成，
+            // 间隔不低于 BACKGROUND_POLL_INTERVAL，失败后再按更长的阶梯退避。
+            if (!this.hasRunningSessions()) {
+                return null;
+            }
+            const floor = Math.max(base, BACKGROUND_POLL_INTERVAL * 1000);
+            if (!this.failStreak) {
+                return floor;
+            }
+            const steps = BACKGROUND_BACKOFF_STEPS;
+            const step = steps[Math.min(this.failStreak, steps.length) - 1] * 1000;
+            return Math.max(floor, step);
+        }
         if (!this.failStreak) {
             return base;
         }
@@ -236,8 +271,8 @@ export class TabBar {
         if (this.destroyed) {
             return;
         }
-        if (document.visibilityState === "visible" && this.panel &&
-            this.panel.isConnected && this.panel.clientWidth > 0) {
+        // 前台照旧刷新；后台只有存在运行中的会话时才刷新（检测它们是否完成）。
+        if (this.isForeground() || this.hasRunningSessions()) {
             await this.refresh();
         }
         if (this.destroyed) {
@@ -247,11 +282,16 @@ export class TabBar {
     }
 
     onVisibilityChange() {
-        if (this.destroyed || document.visibilityState !== "visible") {
+        if (this.destroyed) {
             return;
         }
-        // 页面重新可见时立刻补一次，但别把正在进行的那一轮打断。
-        this.schedule(0);
+        if (document.visibilityState === "visible") {
+            // 页面重新可见时立刻补一次，但别把正在进行的那一轮打断。
+            this.schedule(0);
+            return;
+        }
+        // 变为后台：按后台策略重排定时器；没有运行中的会话就停掉轮询。
+        this.schedule();
     }
 
     /* ---------- 数据 ---------- */

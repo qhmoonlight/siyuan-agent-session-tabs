@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.0 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.1 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -47,24 +47,31 @@ var SESSIONS_PAGE_SIZE = 100;
 var SESSIONS_MAX_PAGES = 50;
 var SESSIONS_PAGE_RETRY = 2;
 var POLL_BACKOFF_STEPS = [15, 30, 60];
+var BACKGROUND_POLL_INTERVAL = 30;
+var BACKGROUND_BACKOFF_STEPS = [60, 120, 240];
 var SWITCH_TIMEOUT = 8e3;
 var SWITCH_CONFIRM_TIMEOUT = 1600;
 var SCHEMA_VERSION = 2;
 var CONTENT_SCAN_LIMIT = 60;
+var COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
 var DEFAULT_SETTINGS = {
   pollInterval: 15,
   hotkeys: true,
   maxTabWidth: 168,
-  // 非当前会话运行结束时是否弹一条思源内提示。默认关闭：
-  // 后台会话完成属于"知道就好"，默认弹窗会变成打扰。
-  completionToast: false,
+  // 其他会话运行结束时的提醒方式：
+  // system = 在后台时发系统通知（失败回退思源内提示，前台用思源内提示）；
+  // toast = 只用思源内提示；off = 不提醒。新安装默认系统通知。
+  completionNotify: "system",
+  // 0.4.0 及以前的旧字段，只为降级兼容保留：保存时始终由 completionNotify 推导。
+  completionToast: true,
   // 正文搜索的候选上限。跟着设置走而不是写死，因为机器差异很大：
   // 老机器读一条几 MB 的 getSession 要半秒，快的机器可以多扫一些。
   contentScanLimit: CONTENT_SCAN_LIMIT,
-  // 是否把正文索引留在本地，默认开启。
+  // 是否把正文索引留在本地，默认关闭（隐私优先）：
+  // 正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
   // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
-  // 代价是正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
-  persistContentIndex: true
+  // 已有的旧索引仍会被读取，直到用户在设置里清除。
+  persistContentIndex: false
 };
 var SETTINGS_LIMITS = {
   pollInterval: [5, 60],
@@ -875,7 +882,7 @@ function createContentIndex(options) {
     dispose,
     /** 立刻把待写的正文落盘。测试与「立即保存」用。 */
     flush: () => flushSaves(),
-    /** 设置里关掉持久化时调用：把已经攒着的写掉，之后不再写。 */
+    /** 设置里清除正文索引时调用：取消待写任务并删掉磁盘上的索引（内存缓存保留）。 */
     clearDisk: async () => {
       if (!storage) {
         return true;
@@ -886,6 +893,22 @@ function createContentIndex(options) {
         saveTimer = 0;
       }
       return storage.clear();
+    },
+    /**
+     * 设置面板用：磁盘上正文索引的占用情况 {entries, chars, bytes, totalBytes}。
+     * 没有配置持久化层时返回 available:false，由界面决定怎么显示。
+     */
+    diskStats: async () => {
+      if (!storage) {
+        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0 };
+      }
+      try {
+        const stats = await storage.diskStats();
+        return Object.assign({ available: true }, stats);
+      } catch (error) {
+        warn("content-index-stats", "读取正文索引占用失败：" + String(error && error.message || error).slice(0, 120));
+        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0 };
+      }
     },
     /** 测试与诊断用：当前缓存了哪些会话。 */
     keys: () => Array.from(cache.keys()),
@@ -924,6 +947,24 @@ function entryPath(id) {
 function isPlainObject(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
+function utf8Bytes(text) {
+  let bytes = 0;
+  const value = String(text);
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 128) {
+      bytes += 1;
+    } else if (code < 2048) {
+      bytes += 2;
+    } else if (code >= 55296 && code <= 56319 && index + 1 < value.length) {
+      bytes += 4;
+      index++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 function sanitizeSegments(raw) {
   if (!Array.isArray(raw)) {
     return [];
@@ -949,7 +990,7 @@ function textChars(segments) {
   return total;
 }
 function parseManifest(raw) {
-  const empty = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+  const empty = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
   if (!isPlainObject(raw)) {
     return empty;
   }
@@ -958,6 +999,7 @@ function parseManifest(raw) {
   }
   const entries = [];
   let chars = 0;
+  let bytes = 0;
   const list = Array.isArray(raw.entries) ? raw.entries : [];
   for (const item of list) {
     if (!isPlainObject(item)) {
@@ -968,18 +1010,22 @@ function parseManifest(raw) {
       continue;
     }
     const charCount2 = Number(item.chars);
+    const byteCount = Number(item.bytes);
     const entry = {
       id,
       updatedAt: Number(item.updatedAt) || 0,
       revision: Number(item.revision) || 0,
       chars: Number.isFinite(charCount2) && charCount2 > 0 ? charCount2 : 0,
       segments: Number(item.segments) || 0,
-      lastUsed: Number(item.lastUsed) || 0
+      lastUsed: Number(item.lastUsed) || 0,
+      // 0.4.0 写出的清单没有 bytes，先记 0，第一次读占用时再补算。
+      bytes: Number.isFinite(byteCount) && byteCount > 0 ? byteCount : 0
     };
     chars += entry.chars;
+    bytes += entry.bytes;
     entries.push(entry);
   }
-  return { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars };
+  return { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars, bytes };
 }
 function createContentIndexStorage(options) {
   const plugin = options.plugin;
@@ -988,7 +1034,7 @@ function createContentIndexStorage(options) {
   };
   const budgetChars = Number(options.budgetChars) > 0 ? Number(options.budgetChars) : 0;
   const budgetEntries = Number(options.budgetEntries) > 0 ? Number(options.budgetEntries) : 0;
-  let manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+  let manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
   let manifestLoaded = false;
   const writeChain = /* @__PURE__ */ new Map();
   let disposed = false;
@@ -1001,7 +1047,7 @@ function createContentIndexStorage(options) {
       const raw = await plugin.loadData(CONTENT_MANIFEST_NAME);
       manifest = parseManifest(raw);
     } catch (error) {
-      manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+      manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
     }
     return manifest;
   }
@@ -1016,6 +1062,10 @@ function createContentIndexStorage(options) {
     manifest.chars -= manifest.entries[index].chars;
     if (manifest.chars < 0) {
       manifest.chars = 0;
+    }
+    manifest.bytes -= manifest.entries[index].bytes || 0;
+    if (manifest.bytes < 0) {
+      manifest.bytes = 0;
     }
     manifest.entries.splice(index, 1);
     return true;
@@ -1041,6 +1091,7 @@ function createContentIndexStorage(options) {
         schemaVersion: 1,
         parserVersion: CONTENT_PARSER_VERSION,
         chars: manifest.chars,
+        bytes: manifest.bytes,
         entries: manifest.entries
       });
       return true;
@@ -1103,17 +1154,19 @@ function createContentIndexStorage(options) {
         return false;
       }
       const chars = textChars(segments);
+      const record = {
+        schemaVersion: 1,
+        parserVersion: CONTENT_PARSER_VERSION,
+        id,
+        updatedAt: Number(entry.updatedAt) || 0,
+        revision: Number(entry.revision) || 0,
+        chars,
+        segments
+      };
+      const bytes = utf8Bytes(JSON.stringify(record));
       const ok = await (async () => {
         try {
-          await plugin.saveData(entryPath(id), {
-            schemaVersion: 1,
-            parserVersion: CONTENT_PARSER_VERSION,
-            id,
-            updatedAt: Number(entry.updatedAt) || 0,
-            revision: Number(entry.revision) || 0,
-            chars,
-            segments
-          });
+          await plugin.saveData(entryPath(id), record);
           return true;
         } catch (error) {
           warn("content-index-write", "写入正文索引条目失败：" + String(error && error.message || error).slice(0, 120));
@@ -1130,9 +1183,11 @@ function createContentIndexStorage(options) {
         revision: Number(entry.revision) || 0,
         chars,
         segments: segments.length,
-        lastUsed: Date.now()
+        lastUsed: Date.now(),
+        bytes
       });
       loaded.chars += chars;
+      loaded.bytes += bytes;
       await writeManifest();
       await trim();
       return true;
@@ -1172,7 +1227,7 @@ function createContentIndexStorage(options) {
       } catch (error) {
       }
     }
-    manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0 };
+    manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
     try {
       await plugin.removeData(CONTENT_MANIFEST_NAME);
     } catch (error) {
@@ -1184,6 +1239,42 @@ function createContentIndexStorage(options) {
     const loaded = await readManifest();
     return loaded.entries.slice();
   }
+  async function diskStats() {
+    const loaded = await readManifest();
+    let repaired = false;
+    for (const entry of loaded.entries) {
+      if (entry.bytes > 0 || entry.chars <= 0) {
+        continue;
+      }
+      try {
+        const raw = await plugin.loadData(entryPath(entry.id));
+        if (!isPlainObject(raw)) {
+          continue;
+        }
+        entry.bytes = utf8Bytes(JSON.stringify(raw));
+        loaded.bytes += entry.bytes;
+        repaired = true;
+      } catch (error) {
+      }
+    }
+    if (repaired) {
+      await writeManifest();
+    }
+    const manifestBytes = utf8Bytes(JSON.stringify({
+      schemaVersion: 1,
+      parserVersion: CONTENT_PARSER_VERSION,
+      chars: loaded.chars,
+      bytes: loaded.bytes,
+      entries: loaded.entries
+    }));
+    return {
+      entries: loaded.entries.length,
+      chars: loaded.chars,
+      bytes: loaded.bytes,
+      totalBytes: loaded.bytes + manifestBytes,
+      loaded: manifestLoaded
+    };
+  }
   function dispose() {
     disposed = true;
     writeChain.clear();
@@ -1194,9 +1285,10 @@ function createContentIndexStorage(options) {
     remove: removeEntry,
     clear,
     listMeta,
+    diskStats,
     dispose,
     /** 测试与诊断用。 */
-    stats: () => ({ entries: manifest.entries.length, chars: manifest.chars, loaded: manifestLoaded })
+    stats: () => ({ entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded })
   };
 }
 
@@ -2294,6 +2386,13 @@ function sanitizeSettings(raw) {
       settings[key] = raw[key];
     }
   }
+  if (!COMPLETION_NOTIFY_MODES.includes(settings.completionNotify)) {
+    settings.completionNotify = DEFAULT_SETTINGS.completionNotify;
+  }
+  if (raw.completionNotify === void 0 && typeof raw.completionToast === "boolean") {
+    settings.completionNotify = raw.completionToast ? "system" : "off";
+  }
+  settings.completionToast = settings.completionNotify !== "off";
   settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
   return settings;
 }
@@ -2447,6 +2546,18 @@ var TabBar = class {
   get settings() {
     return this.plugin.settings;
   }
+  /** 页面可见、面板也在屏幕上：用户此刻看得到标签栏。 */
+  isForeground() {
+    return typeof document !== "undefined" && document.visibilityState === "visible" && !!this.panel && this.panel.isConnected && this.panel.clientWidth > 0;
+  }
+  /**
+   * 是否还有「已经观察到运行中」的会话。
+   * 后台只为它们保底轮询；没有就不排下一次，等页面重新可见时再恢复。
+   */
+  hasRunningSessions() {
+    const sessions = this.store && Array.isArray(this.store.sessions) ? this.store.sessions : [];
+    return sessions.some((session) => !!(session && session.agentRunning));
+  }
   /* ---------- 生命周期 ---------- */
   mounted() {
     return !!(this.el && this.el.isConnected && this.panel && this.panel.isConnected && this.el.parentElement === this.panel);
@@ -2549,6 +2660,9 @@ var TabBar = class {
     }
     this.stopPolling();
     const wait = typeof delay === "number" ? delay : this.pollMillis();
+    if (wait === null) {
+      return;
+    }
     this.timer = window.setTimeout(() => {
       this.timer = 0;
       void this.tick();
@@ -2556,6 +2670,18 @@ var TabBar = class {
   }
   pollMillis() {
     const base = clamp(Number(this.settings.pollInterval) || 15, 5, 60) * 1e3;
+    if (!this.isForeground()) {
+      if (!this.hasRunningSessions()) {
+        return null;
+      }
+      const floor = Math.max(base, BACKGROUND_POLL_INTERVAL * 1e3);
+      if (!this.failStreak) {
+        return floor;
+      }
+      const steps2 = BACKGROUND_BACKOFF_STEPS;
+      const step2 = steps2[Math.min(this.failStreak, steps2.length) - 1] * 1e3;
+      return Math.max(floor, step2);
+    }
     if (!this.failStreak) {
       return base;
     }
@@ -2573,7 +2699,7 @@ var TabBar = class {
     if (this.destroyed) {
       return;
     }
-    if (document.visibilityState === "visible" && this.panel && this.panel.isConnected && this.panel.clientWidth > 0) {
+    if (this.isForeground() || this.hasRunningSessions()) {
       await this.refresh();
     }
     if (this.destroyed) {
@@ -2582,10 +2708,14 @@ var TabBar = class {
     this.schedule();
   }
   onVisibilityChange() {
-    if (this.destroyed || document.visibilityState !== "visible") {
+    if (this.destroyed) {
       return;
     }
-    this.schedule(0);
+    if (document.visibilityState === "visible") {
+      this.schedule(0);
+      return;
+    }
+    this.schedule();
   }
   /* ---------- 数据 ---------- */
   /**
@@ -4527,6 +4657,82 @@ function refreshFeedbackOf(result, L) {
 
 // src/ui/settings.js
 var import_siyuan2 = require("siyuan");
+
+// src/utils/notify.js
+function notificationApi() {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const api = window.Notification;
+  return typeof api === "function" ? api : null;
+}
+function systemNotifyPermission() {
+  const api = notificationApi();
+  if (!api) {
+    return "unsupported";
+  }
+  return typeof api.permission === "string" ? api.permission : "granted";
+}
+async function requestSystemNotifyPermission() {
+  const api = notificationApi();
+  if (!api) {
+    return "unsupported";
+  }
+  const permission = systemNotifyPermission();
+  if (permission === "granted" || permission === "denied") {
+    return permission;
+  }
+  if (typeof api.requestPermission !== "function") {
+    return permission;
+  }
+  try {
+    const result = await api.requestPermission();
+    return typeof result === "string" ? result : permission;
+  } catch (error) {
+    return "denied";
+  }
+}
+function showSystemNotification(options) {
+  const api = notificationApi();
+  if (!api) {
+    return false;
+  }
+  if (systemNotifyPermission() !== "granted") {
+    return false;
+  }
+  const title = options && typeof options.title === "string" ? options.title : "Agent Session Tabs";
+  const body = options && typeof options.body === "string" ? options.body : "";
+  try {
+    const notification = new api(title, { body, tag: options && options.tag });
+    if (notification && typeof notification === "object") {
+      notification.onclick = () => {
+        try {
+          if (typeof window !== "undefined" && typeof window.focus === "function") {
+            window.focus();
+          }
+        } catch (error) {
+        }
+        try {
+          if (typeof notification.close === "function") {
+            notification.close();
+          }
+        } catch (error) {
+        }
+        if (options && typeof options.onClick === "function") {
+          try {
+            options.onClick();
+          } catch (error) {
+          }
+        }
+      };
+    }
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+// src/ui/settings.js
 function openSettingsDialog(plugin) {
   const L = plugin.L;
   const settings = plugin.settings;
@@ -4546,10 +4752,10 @@ function openSettingsDialog(plugin) {
       L.hotkeys,
       '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' + (settings.hotkeys ? " checked" : "") + ">"
     ) + row(
-      "completionToast",
-      L.completionToast,
-      '<input class="b3-switch fn__flex-center" data-setting="completionToast" type="checkbox"' + (settings.completionToast ? " checked" : "") + ">"
-    ) + row(
+      "completionNotify",
+      L.completionNotify,
+      '<select class="b3-select fn__flex-center" data-setting="completionNotify">' + notifyOption("system", L.completionNotifySystem, settings.completionNotify) + notifyOption("toast", L.completionNotifyToast, settings.completionNotify) + notifyOption("off", L.completionNotifyOff, settings.completionNotify) + "</select>"
+    ) + '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' + row(
       "contentScanLimit",
       L.contentScanLimit,
       '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit" type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '" max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1" value="' + settings.contentScanLimit + '">'
@@ -4557,10 +4763,55 @@ function openSettingsDialog(plugin) {
       "persistContentIndex",
       L.persistContentIndex,
       '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex" type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">"
+    ) + '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" + row(
+      "contentIndexUsage",
+      L.contentIndexUsage,
+      '<span class="agent-tabs-settings__usage" data-role="content-usage">' + L.contentIndexUsageLoading + "</span>"
     ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>'
   });
   const root = dialog.element;
   const diagBox = root.querySelector('[data-role="diag"]');
+  const usageBox = root.querySelector('[data-role="content-usage"]');
+  const notifyHint = root.querySelector('[data-role="notify-hint"]');
+  let usage = null;
+  const renderNotifyHint = () => {
+    if (!notifyHint) {
+      return;
+    }
+    let text = "";
+    if (settings.completionNotify === "system") {
+      const permission = systemNotifyPermission();
+      if (permission === "denied") {
+        text = L.completionNotifyDenied;
+      } else if (permission === "unsupported") {
+        text = L.completionNotifyUnsupported;
+      }
+    }
+    notifyHint.textContent = text;
+  };
+  const renderUsage = async () => {
+    let stats = null;
+    try {
+      stats = plugin.contentIndex && typeof plugin.contentIndex.diskStats === "function" ? await plugin.contentIndex.diskStats() : null;
+    } catch (error) {
+      stats = null;
+    }
+    usage = stats && stats.available ? stats : null;
+    if (usageBox) {
+      if (!usage) {
+        usageBox.textContent = L.contentIndexUsageFailed;
+      } else if (!usage.entries) {
+        usageBox.textContent = L.contentIndexUsageNone;
+      } else {
+        usageBox.textContent = fillLabel(L.contentIndexUsageValue, {
+          count: usage.entries,
+          size: formatBytes(usage.totalBytes),
+          bytes: usage.totalBytes
+        });
+      }
+    }
+    return usage;
+  };
   root.addEventListener("click", async (event) => {
     const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
     if (!target) {
@@ -4589,6 +4840,7 @@ function openSettingsDialog(plugin) {
         }
         plugin.queueSave(true);
         target.textContent = L.contentCleared;
+        void renderUsage();
       } catch (error) {
         target.textContent = L.contentClearFailed;
       }
@@ -4615,7 +4867,7 @@ function openSettingsDialog(plugin) {
       }
     }
   });
-  root.addEventListener("change", (event) => {
+  root.addEventListener("change", async (event) => {
     const target = event.target;
     if (!(target instanceof Element)) {
       return;
@@ -4624,11 +4876,63 @@ function openSettingsDialog(plugin) {
     if (!key) {
       return;
     }
-    if (key === "hotkeys" || key === "completionToast" || key === "persistContentIndex") {
-      settings[key] = !!target.checked;
-      if (key === "hotkeys") {
-        plugin.applyHotkeys();
+    if (key === "persistContentIndex") {
+      if (target.checked) {
+        const confirmed = await confirmDialog({
+          title: L.persistEnableTitle,
+          content: L.persistEnableConfirm,
+          cancelLabel: L.cancel,
+          okLabel: L.persistEnableOk
+        });
+        if (!confirmed) {
+          target.checked = false;
+          return;
+        }
+        settings.persistContentIndex = true;
+        plugin.queueSave(true);
+        return;
       }
+      settings.persistContentIndex = false;
+      plugin.queueSave(true);
+      const stats = await renderUsage();
+      if (stats && stats.entries > 0) {
+        const clear = await confirmDialog({
+          title: L.persistDisableTitle,
+          content: fillLabel(L.persistDisableConfirm, {
+            count: stats.entries,
+            size: formatBytes(stats.totalBytes),
+            bytes: stats.totalBytes
+          }),
+          cancelLabel: L.persistDisableKeep,
+          okLabel: L.persistDisableClear
+        });
+        if (clear) {
+          try {
+            await plugin.contentIndex.clearDisk();
+            (0, import_siyuan2.showMessage)(L.contentCleared, 3e3);
+          } catch (error) {
+            (0, import_siyuan2.showMessage)(L.contentClearFailed, 4e3, "error");
+          }
+          await renderUsage();
+        }
+      }
+      return;
+    }
+    if (key === "completionNotify") {
+      const value = target.value;
+      settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value) ? value : DEFAULT_SETTINGS.completionNotify;
+      settings.completionToast = settings.completionNotify !== "off";
+      target.value = settings.completionNotify;
+      if (settings.completionNotify === "system" && systemNotifyPermission() === "default") {
+        await requestSystemNotifyPermission();
+      }
+      renderNotifyHint();
+      plugin.queueSave(true);
+      return;
+    }
+    if (key === "hotkeys") {
+      settings.hotkeys = !!target.checked;
+      plugin.applyHotkeys();
     } else if (key === "contentScanLimit") {
       settings[key] = normalizeContentScanLimit(target.value);
       target.value = String(settings[key]);
@@ -4649,9 +4953,11 @@ function openSettingsDialog(plugin) {
     }
     plugin.queueSave(true);
   });
+  renderNotifyHint();
+  void renderUsage();
   return dialog;
 }
-function confirmClear(L) {
+function confirmDialog(options) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (value) => {
@@ -4663,9 +4969,9 @@ function confirmClear(L) {
       resolve(value);
     };
     const dialog = new import_siyuan2.Dialog({
-      title: L.contentClearTitle,
-      width: "360px",
-      content: '<div class="b3-dialog__content"><div class="b3-dialog__action">' + L.contentClearConfirm + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--text" data-action="cancel">' + L.cancel + '</button><button class="b3-button b3-button--cancel" data-action="ok">' + L.confirm + "</button></div></div>"
+      title: options.title,
+      width: options.width || "360px",
+      content: '<div class="b3-dialog__content"><div class="b3-dialog__action">' + options.content + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--text" data-action="cancel">' + options.cancelLabel + '</button><button class="b3-button b3-button--cancel" data-action="ok">' + options.okLabel + "</button></div></div>"
     });
     dialog.element.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
@@ -4680,6 +4986,30 @@ function confirmClear(L) {
       }
     });
   });
+}
+function confirmClear(L) {
+  return confirmDialog({
+    title: L.contentClearTitle,
+    content: L.contentClearConfirm,
+    cancelLabel: L.cancel,
+    okLabel: L.confirm
+  });
+}
+function notifyOption(value, label, current) {
+  return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
+function fillLabel(template, values) {
+  return String(template).replace(/\$\{(\w+)\}/g, (match, name) => Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
+}
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) {
+    return value + " B";
+  }
+  if (value < 1024 * 1024) {
+    return (value / 1024).toFixed(1) + " KB";
+  }
+  return (value / (1024 * 1024)).toFixed(1) + " MB";
 }
 function row(setting, label, control) {
   return '<div class="agent-tabs-settings__row" data-row="' + setting + '"><span class="agent-tabs-settings__label">' + label + "</span>" + control + "</div>";
@@ -4701,6 +5031,12 @@ var FALLBACK_LABELS = {
   maxTabWidth: "页签最大宽度（像素）",
   hotkeys: "启用键盘快捷键",
   completionToast: "其他会话完成时弹出提示",
+  completionNotify: "其他会话完成时的提醒方式",
+  completionNotifySystem: "系统通知（后台时弹出）",
+  completionNotifyToast: "仅思源内提示",
+  completionNotifyOff: "不提醒",
+  completionNotifyDenied: "系统通知未获授权，后台完成时会回退为思源内提示。可在系统或浏览器设置中允许通知。",
+  completionNotifyUnsupported: "当前环境不支持系统通知，后台完成时会回退为思源内提示。",
   contentScanLimit: "正文搜索候选上限",
   close: "关闭",
   rename: "重命名",
@@ -4788,6 +5124,19 @@ var FALLBACK_LABELS = {
   contentClearConfirm: "清除后需要重新扫描会话正文，确定继续？",
   contentCleared: "已清除",
   contentClearFailed: "清除失败",
+  contentIndexUsage: "已保存的正文索引",
+  contentIndexUsageValue: "已保存 ${count} 个会话，约 ${size}（${bytes} 字节）",
+  contentIndexUsageNone: "未保存任何正文索引",
+  contentIndexUsageFailed: "无法读取正文索引占用",
+  contentIndexUsageLoading: "正在读取…",
+  persistHint: "开启后，用户与助手的完整正文会以明文 JSON 保存在思源的 data/storage/petal 目录，并随思源备份与云同步；关闭时索引只保留在内存中，重启后需要重新扫描。",
+  persistEnableTitle: "开启正文索引",
+  persistEnableConfirm: "开启后，用户与助手的完整正文会以明文 JSON 保存在思源的 data/storage/petal 目录，并随思源备份与云同步。确定要开启吗？",
+  persistEnableOk: "仍要开启",
+  persistDisableTitle: "关闭正文索引",
+  persistDisableConfirm: "关闭后不再写入新的正文索引。磁盘上仍保留 ${count} 个会话的旧索引（约 ${size}），它们会继续随思源备份与云同步。要一并清除这些旧索引吗？",
+  persistDisableKeep: "保留旧索引",
+  persistDisableClear: "清除旧索引",
   // 未读与完成提醒
   unreadCount: "${count} 个未读",
   markAllRead: "全部标为已读",
@@ -4827,7 +5176,7 @@ var FALLBACK_LABELS = {
 };
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.4.0" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.4.1" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
@@ -5294,13 +5643,25 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     return { status: "error", code: 0, total: 0, complete: false, at: Date.now() };
   }
   /**
-   * 一轮同步结束后处理「完成提醒」：只在设置开启、且该会话不是当前会话时提示。
+   * 一轮同步结束后处理「完成提醒」。
+   *
+   * 先把本轮完成的会话取走再判断开关：关掉提醒时也要清掉记录，
+   * 否则以后重新打开会把很久以前完成的会话一次性提醒出来。
+   * - off：不提醒；
+   * - system：后台（页面隐藏或面板不可见）发系统通知，发送失败回退思源内提示；
+   *   前台只用思源内提示，避免用户正看着时再弹一次系统通知；
+   * - toast：只用思源内提示。
    */
   afterSync() {
-    if (!this.settings.completionToast) {
+    const fresh = this.store.takeCompleted();
+    if (fresh.length === 0) {
       return;
     }
-    const fresh = this.store.takeCompleted();
+    const mode = COMPLETION_NOTIFY_MODES.includes(this.settings.completionNotify) ? this.settings.completionNotify : DEFAULT_SETTINGS.completionNotify;
+    if (mode === "off") {
+      return;
+    }
+    const foreground = this.tabBar && typeof this.tabBar.isForeground === "function" ? this.tabBar.isForeground() : typeof document !== "undefined" && document.visibilityState === "visible";
     for (const id of fresh) {
       if (id === this.store.activeId) {
         continue;
@@ -5309,7 +5670,21 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       if (!session) {
         continue;
       }
-      (0, import_siyuan3.showMessage)(this.L.completedToast.replace("${title}", session.title || this.L.untitled), 4e3);
+      const text = this.L.completedToast.replace("${title}", session.title || this.L.untitled);
+      if (mode === "system" && !foreground) {
+        const shown = showSystemNotification({
+          title: "Agent Session Tabs",
+          body: text,
+          tag: "agent-tabs-" + id,
+          onClick: () => {
+            void this.switchTo(id);
+          }
+        });
+        if (shown) {
+          continue;
+        }
+      }
+      (0, import_siyuan3.showMessage)(text, 4e3);
     }
   }
   /* ---------- 切换 ---------- */

@@ -46,6 +46,11 @@ export const SESSIONS_PAGE_RETRY = 2;
 // 连续刷新失败时的退避阶梯（秒）。取 max(pollInterval, 阶梯值)，
 // 这样把刷新间隔调到 60 秒时不会被"退避"成更快的 15 秒。
 export const POLL_BACKOFF_STEPS = [15, 30, 60];
+// 页面在后台（窗口最小化、切走或面板隐藏）时，不能按前台频率刷，
+// 但也不能完全不轮询：只有「已经看到运行中」的会话才需要保底检测完成。
+// 后台间隔不低于这个值，失败后再按下面的阶梯退避。
+export const BACKGROUND_POLL_INTERVAL = 30;
+export const BACKGROUND_BACKOFF_STEPS = [60, 120, 240];
 // 页面重新可见后，到这个时间差才补一次刷新，避免频繁切窗口就狂刷。
 export const VISIBLE_REFRESH_GAP = 2000;
 
@@ -67,20 +72,27 @@ export const SCHEMA_VERSION = 2;
 // 的 JSON 解析。因此这里给一个保守默认值，并开放成设置项让用户按机器调整。
 export const CONTENT_SCAN_LIMIT = 60;
 
+/** 会话完成提醒方式：系统通知（后台）/ 仅思源内提示 / 关闭。 */
+export const COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
+
 export const DEFAULT_SETTINGS = {
     pollInterval: 15,
     hotkeys: true,
     maxTabWidth: 168,
-    // 非当前会话运行结束时是否弹一条思源内提示。默认关闭：
-    // 后台会话完成属于"知道就好"，默认弹窗会变成打扰。
-    completionToast: false,
+    // 其他会话运行结束时的提醒方式：
+    // system = 在后台时发系统通知（失败回退思源内提示，前台用思源内提示）；
+    // toast = 只用思源内提示；off = 不提醒。新安装默认系统通知。
+    completionNotify: "system",
+    // 0.4.0 及以前的旧字段，只为降级兼容保留：保存时始终由 completionNotify 推导。
+    completionToast: true,
     // 正文搜索的候选上限。跟着设置走而不是写死，因为机器差异很大：
     // 老机器读一条几 MB 的 getSession 要半秒，快的机器可以多扫一些。
     contentScanLimit: CONTENT_SCAN_LIMIT,
-    // 是否把正文索引留在本地，默认开启。
+    // 是否把正文索引留在本地，默认关闭（隐私优先）：
+    // 正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
     // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
-    // 代价是正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
-    persistContentIndex: true,
+    // 已有的旧索引仍会被读取，直到用户在设置里清除。
+    persistContentIndex: false,
 };
 
 export const SETTINGS_LIMITS = {

@@ -378,7 +378,7 @@ export class StubElement {
         // 真实浏览器里 <input value="60"> 会把 value 属性映射成 property，
         // 桩不映射的话，读 input.value 永远拿到空串，测设置面板就只能测个寂寞。
         // 注意 tagName 在桩里是大写（跟真实 DOM 一致），不能写 "input"。
-        if (name === "value" && this.tagName === "INPUT") {
+        if (name === "value" && (this.tagName === "INPUT" || this.tagName === "SELECT" || this.tagName === "OPTION")) {
             this.value = String(value);
         }
         if (name === "checked" && this.tagName === "INPUT") {

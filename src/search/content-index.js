@@ -465,7 +465,7 @@ export function createContentIndex(options) {
         dispose,
         /** 立刻把待写的正文落盘。测试与「立即保存」用。 */
         flush: () => flushSaves(),
-        /** 设置里关掉持久化时调用：把已经攒着的写掉，之后不再写。 */
+        /** 设置里清除正文索引时调用：取消待写任务并删掉磁盘上的索引（内存缓存保留）。 */
         clearDisk: async () => {
             if (!storage) {
                 return true;
@@ -476,6 +476,23 @@ export function createContentIndex(options) {
                 saveTimer = 0;
             }
             return storage.clear();
+        },
+        /**
+         * 设置面板用：磁盘上正文索引的占用情况 {entries, chars, bytes, totalBytes}。
+         * 没有配置持久化层时返回 available:false，由界面决定怎么显示。
+         */
+        diskStats: async () => {
+            if (!storage) {
+                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0};
+            }
+            try {
+                const stats = await storage.diskStats();
+                return Object.assign({available: true}, stats);
+            } catch (error) {
+                warn("content-index-stats", "读取正文索引占用失败：" +
+                    String((error && error.message) || error).slice(0, 120));
+                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0};
+            }
         },
         /** 测试与诊断用：当前缓存了哪些会话。 */
         keys: () => Array.from(cache.keys()),

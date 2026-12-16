@@ -1,12 +1,25 @@
 /**
  * 设置面板。
  *
- * 设置项与 0.2.x 完全一致，只多了一个「其他会话完成时弹出提示」。
+ * 0.4.1 起：
+ * - 「其他会话完成时的提醒方式」三选一（系统通知 / 仅思源内提示 / 不提醒）；
+ * - 「保留正文索引」默认关闭，开启前必须明确确认正文会明文落盘并随思源同步；
+ *   关闭时若磁盘上还有旧索引，提示条数与占用，并可一并清除；
+ * - 设置页展示正文索引当前占用的会话条数与空间。
  * 诊断文本走同一个方法渲染，复制失败时保留文本让用户自己选中。
  */
 import {Dialog, showMessage} from "siyuan";
-import {SETTINGS_LIMITS, normalizeContentScanLimit} from "../constants.js";
+import {
+    COMPLETION_NOTIFY_MODES,
+    DEFAULT_SETTINGS,
+    SETTINGS_LIMITS,
+    normalizeContentScanLimit,
+} from "../constants.js";
 import {clamp} from "../utils/dom.js";
+import {
+    requestSystemNotifyPermission,
+    systemNotifyPermission,
+} from "../utils/notify.js";
 
 export function openSettingsDialog(plugin) {
     const L = plugin.L;
@@ -29,9 +42,13 @@ export function openSettingsDialog(plugin) {
             row("hotkeys", L.hotkeys,
                 '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' +
                 (settings.hotkeys ? " checked" : "") + ">") +
-            row("completionToast", L.completionToast,
-                '<input class="b3-switch fn__flex-center" data-setting="completionToast" type="checkbox"' +
-                (settings.completionToast ? " checked" : "") + ">") +
+            row("completionNotify", L.completionNotify,
+                '<select class="b3-select fn__flex-center" data-setting="completionNotify">' +
+                notifyOption("system", L.completionNotifySystem, settings.completionNotify) +
+                notifyOption("toast", L.completionNotifyToast, settings.completionNotify) +
+                notifyOption("off", L.completionNotifyOff, settings.completionNotify) +
+                "</select>") +
+            '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' +
             row("contentScanLimit", L.contentScanLimit,
                 '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit"' +
                 ' type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '"' +
@@ -40,6 +57,10 @@ export function openSettingsDialog(plugin) {
             row("persistContentIndex", L.persistContentIndex,
                 '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex"' +
                 ' type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">") +
+            '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" +
+            row("contentIndexUsage", L.contentIndexUsage,
+                '<span class="agent-tabs-settings__usage" data-role="content-usage">' +
+                L.contentIndexUsageLoading + "</span>") +
             '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + "</div>" +
             '<div class="agent-tabs-settings__actions">' +
             '<button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + "</button>" +
@@ -52,6 +73,57 @@ export function openSettingsDialog(plugin) {
 
     const root = dialog.element;
     const diagBox = root.querySelector('[data-role="diag"]');
+    const usageBox = root.querySelector('[data-role="content-usage"]');
+    const notifyHint = root.querySelector('[data-role="notify-hint"]');
+
+    /** 最近一次读到的磁盘占用；null 表示读取失败或当前环境不提供。 */
+    let usage = null;
+
+    const renderNotifyHint = () => {
+        if (!notifyHint) {
+            return;
+        }
+        let text = "";
+        if (settings.completionNotify === "system") {
+            const permission = systemNotifyPermission();
+            if (permission === "denied") {
+                text = L.completionNotifyDenied;
+            } else if (permission === "unsupported") {
+                text = L.completionNotifyUnsupported;
+            }
+        }
+        notifyHint.textContent = text;
+    };
+
+    /**
+     * 读取并展示正文索引的条数与占用空间。
+     * 读取失败只影响这一行文字，不影响设置面板其余功能。
+     */
+    const renderUsage = async () => {
+        let stats = null;
+        try {
+            stats = plugin.contentIndex && typeof plugin.contentIndex.diskStats === "function"
+                ? await plugin.contentIndex.diskStats()
+                : null;
+        } catch (error) {
+            stats = null;
+        }
+        usage = stats && stats.available ? stats : null;
+        if (usageBox) {
+            if (!usage) {
+                usageBox.textContent = L.contentIndexUsageFailed;
+            } else if (!usage.entries) {
+                usageBox.textContent = L.contentIndexUsageNone;
+            } else {
+                usageBox.textContent = fillLabel(L.contentIndexUsageValue, {
+                    count: usage.entries,
+                    size: formatBytes(usage.totalBytes),
+                    bytes: usage.totalBytes,
+                });
+            }
+        }
+        return usage;
+    };
 
     root.addEventListener("click", async (event) => {
         const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
@@ -83,6 +155,7 @@ export function openSettingsDialog(plugin) {
                 }
                 plugin.queueSave(true);
                 target.textContent = L.contentCleared;
+                void renderUsage();
             } catch (error) {
                 target.textContent = L.contentClearFailed;
             }
@@ -111,7 +184,7 @@ export function openSettingsDialog(plugin) {
         }
     });
 
-    root.addEventListener("change", (event) => {
+    root.addEventListener("change", async (event) => {
         const target = event.target;
         if (!(target instanceof Element)) {
             return;
@@ -120,11 +193,68 @@ export function openSettingsDialog(plugin) {
         if (!key) {
             return;
         }
-        if (key === "hotkeys" || key === "completionToast" || key === "persistContentIndex") {
-            settings[key] = !!target.checked;
-            if (key === "hotkeys") {
-                plugin.applyHotkeys();
+        if (key === "persistContentIndex") {
+            if (target.checked) {
+                // 首次落盘前明确询问：正文会以明文 JSON 落盘，并随思源备份与云同步。
+                const confirmed = await confirmDialog({
+                    title: L.persistEnableTitle,
+                    content: L.persistEnableConfirm,
+                    cancelLabel: L.cancel,
+                    okLabel: L.persistEnableOk,
+                });
+                if (!confirmed) {
+                    target.checked = false;
+                    return;
+                }
+                settings.persistContentIndex = true;
+                plugin.queueSave(true);
+                return;
             }
+            settings.persistContentIndex = false;
+            plugin.queueSave(true);
+            const stats = await renderUsage();
+            if (stats && stats.entries > 0) {
+                // 关掉开关不会自动删除旧文件：先提示条数与占用，再让用户决定是否一并清除。
+                const clear = await confirmDialog({
+                    title: L.persistDisableTitle,
+                    content: fillLabel(L.persistDisableConfirm, {
+                        count: stats.entries,
+                        size: formatBytes(stats.totalBytes),
+                        bytes: stats.totalBytes,
+                    }),
+                    cancelLabel: L.persistDisableKeep,
+                    okLabel: L.persistDisableClear,
+                });
+                if (clear) {
+                    try {
+                        await plugin.contentIndex.clearDisk();
+                        showMessage(L.contentCleared, 3000);
+                    } catch (error) {
+                        showMessage(L.contentClearFailed, 4000, "error");
+                    }
+                    await renderUsage();
+                }
+            }
+            return;
+        }
+        if (key === "completionNotify") {
+            const value = target.value;
+            settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value)
+                ? value
+                : DEFAULT_SETTINGS.completionNotify;
+            settings.completionToast = settings.completionNotify !== "off";
+            target.value = settings.completionNotify;
+            if (settings.completionNotify === "system" && systemNotifyPermission() === "default") {
+                // 切到系统通知是用户手势，正好在这里申请权限；拒绝后仍回退思源内提示。
+                await requestSystemNotifyPermission();
+            }
+            renderNotifyHint();
+            plugin.queueSave(true);
+            return;
+        }
+        if (key === "hotkeys") {
+            settings.hotkeys = !!target.checked;
+            plugin.applyHotkeys();
         } else if (key === "contentScanLimit") {
             // 这一项和上面几个不一样：填错了不是「不改」，而是明确回退到默认值。
             // 候选上限是正文搜索的闸门，留空或填成 0 会让搜索静默失效，
@@ -151,14 +281,17 @@ export function openSettingsDialog(plugin) {
         plugin.queueSave(true);
     });
 
+    renderNotifyHint();
+    void renderUsage();
+
     return dialog;
 }
 
 /**
  * 确认对话框。思源的 confirm 没有 Promise 版本，这里自己搭一个：
- * 只在点「清除」按钮时自己关，点遮罩或 Esc 都算取消。
+ * 只在点确认按钮时返回 true，点遮罩或 Esc 都算取消。
  */
-function confirmClear(L) {
+function confirmDialog(options) {
     return new Promise((resolve) => {
         let settled = false;
         const done = (value) => {
@@ -170,13 +303,13 @@ function confirmClear(L) {
             resolve(value);
         };
         const dialog = new Dialog({
-            title: L.contentClearTitle,
-            width: "360px",
+            title: options.title,
+            width: options.width || "360px",
             content: '<div class="b3-dialog__content">' +
-                '<div class="b3-dialog__action">' + L.contentClearConfirm + "</div>" +
+                '<div class="b3-dialog__action">' + options.content + "</div>" +
                 '<div class="agent-tabs-settings__actions">' +
-                '<button class="b3-button b3-button--text" data-action="cancel">' + L.cancel + "</button>" +
-                '<button class="b3-button b3-button--cancel" data-action="ok">' + L.confirm + "</button>" +
+                '<button class="b3-button b3-button--text" data-action="cancel">' + options.cancelLabel + "</button>" +
+                '<button class="b3-button b3-button--cancel" data-action="ok">' + options.okLabel + "</button>" +
                 "</div></div>",
         });
         dialog.element.addEventListener("click", (event) => {
@@ -192,6 +325,37 @@ function confirmClear(L) {
             }
         });
     });
+}
+
+function confirmClear(L) {
+    return confirmDialog({
+        title: L.contentClearTitle,
+        content: L.contentClearConfirm,
+        cancelLabel: L.cancel,
+        okLabel: L.confirm,
+    });
+}
+
+function notifyOption(value, label, current) {
+    return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
+
+/** 把 ${name} 占位符替换成对应文本；没给值的占位符原样保留。 */
+function fillLabel(template, values) {
+    return String(template).replace(/\$\{(\w+)\}/g, (match, name) =>
+        Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
+}
+
+/** 字节数转成便于阅读的大小。 */
+function formatBytes(bytes) {
+    const value = Number(bytes) || 0;
+    if (value < 1024) {
+        return value + " B";
+    }
+    if (value < 1024 * 1024) {
+        return (value / 1024).toFixed(1) + " KB";
+    }
+    return (value / (1024 * 1024)).toFixed(1) + " MB";
 }
 
 function row(setting, label, control) {

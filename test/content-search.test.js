@@ -65,6 +65,25 @@ const LABELS = {
     contentClearFailed: "清除失败",
     contentClearIndex: "清除正文索引",
     persistContentIndex: "保留正文索引",
+    completionNotify: "其他会话完成时的提醒方式",
+    completionNotifySystem: "系统通知（后台时弹出）",
+    completionNotifyToast: "仅思源内提示",
+    completionNotifyOff: "不提醒",
+    completionNotifyDenied: "系统通知未获授权",
+    completionNotifyUnsupported: "当前环境不支持系统通知",
+    contentIndexUsage: "已保存的正文索引",
+    contentIndexUsageValue: "已保存 ${count} 个会话，约 ${size}（${bytes} 字节）",
+    contentIndexUsageNone: "未保存任何正文索引",
+    contentIndexUsageFailed: "无法读取正文索引占用",
+    contentIndexUsageLoading: "正在读取…",
+    persistHint: "开启后正文会以明文 JSON 落盘并随思源同步",
+    persistEnableTitle: "开启正文索引",
+    persistEnableConfirm: "开启后正文会明文落盘，确定要开启吗？",
+    persistEnableOk: "仍要开启",
+    persistDisableTitle: "关闭正文索引",
+    persistDisableConfirm: "关闭后仍保留 ${count} 个会话的旧索引（约 ${size}），要一并清除吗？",
+    persistDisableKeep: "保留旧索引",
+    persistDisableClear: "清除旧索引",
     cancel: "取消",
     confirm: "确定",
     pickerManagerOpening: "正在打开会话管理…",
@@ -1057,8 +1076,9 @@ test("磁盘上的内容版本比会话旧时，先返回旧结果再后台补�
     fresh.dispose();
 }));
 
-test("持久化开关在设置面板里可读写，切换后立刻落盘", withEnv(async () => {
+test("持久化开关默认关闭，开启要先确认，关闭后立刻落盘", withEnv(async () => {
     const saved = [];
+    let statsCalls = 0;
     const plugin = {
         L: LABELS,
         settings: Object.assign({}, DEFAULT_SETTINGS),
@@ -1066,17 +1086,143 @@ test("持久化开关在设置面板里可读写，切换后立刻落盘", withE
         queueSave() {
             saved.push(JSON.parse(JSON.stringify(plugin.settings)));
         },
-        contentIndex: {clearDisk: async () => {}},
+        contentIndex: {
+            clearDisk: async () => {},
+            diskStats: async () => {
+                statsCalls += 1;
+                return {available: true, entries: 0, chars: 0, bytes: 0, totalBytes: 0};
+            },
+        },
     };
     const dialog = openSettingsDialog(plugin);
     const toggle = dialog.element.querySelector('[data-setting="persistContentIndex"]');
     assert.ok(toggle, "设置面板里要有「保留正文索引」开关");
-    assert.equal(toggle.checked, true, "默认开启");
+    assert.equal(toggle.checked, false, "默认关闭");
+    assert.equal(plugin.settings.persistContentIndex, false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(statsCalls >= 1, "设置页打开时要读取占用");
 
+    // 勾选后先弹出确认框；点取消不能打开，开关要恢复未勾选。
+    toggle.checked = true;
+    toggle.dispatchEvent({type: "change"});
+    const first = dialogs[dialogs.length - 1];
+    assert.ok(first && first.element.querySelector('[data-action="ok"]'), "开启前要明确确认");
+    first.element.querySelector('[data-action="cancel"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(plugin.settings.persistContentIndex, false, "取消后不能开启");
+    assert.equal(toggle.checked, false, "取消后开关要恢复");
+    assert.equal(saved.length, 0, "取消时不应保存");
+
+    // 再勾选并确认，才真正打开并落盘。
+    toggle.checked = true;
+    toggle.dispatchEvent({type: "change"});
+    const second = dialogs[dialogs.length - 1];
+    second.element.querySelector('[data-action="ok"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(plugin.settings.persistContentIndex, true);
+    assert.ok(saved.length >= 1, "开启后要落盘");
+    assert.equal(saved[saved.length - 1].persistContentIndex, true);
+
+    // 关闭：磁盘没有旧索引，不弹清除确认，立即落盘。
     toggle.checked = false;
     toggle.dispatchEvent({type: "change"});
+    await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(plugin.settings.persistContentIndex, false);
-    assert.ok(saved.length >= 1, "切换后要落盘");
+    assert.equal(saved[saved.length - 1].persistContentIndex, false);
+    dialog.destroy();
+}));
+
+test("设置页显示正文索引的条数与占用空间", withEnv(async () => {
+    const plugin = {
+        L: LABELS,
+        settings: Object.assign({}, DEFAULT_SETTINGS),
+        queueSave() {},
+        contentIndex: {
+            clearDisk: async () => {},
+            diskStats: async () => ({available: true, entries: 3, chars: 4000, bytes: 2048, totalBytes: 2560}),
+        },
+    };
+    const dialog = openSettingsDialog(plugin);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const usage = dialog.element.querySelector('[data-role="content-usage"]');
+    assert.ok(usage, "设置页要有占用显示");
+    assert.match(usage.textContent, /3/);
+    assert.match(usage.textContent, /2\.5 KB/);
+    assert.match(usage.textContent, /2560 字节/);
+    dialog.destroy();
+}));
+
+test("关闭持久化时提示旧索引的条数与占用，并可一并清除", withEnv(async () => {
+    let cleared = 0;
+    let entries = 2;
+    const saved = [];
+    const plugin = {
+        L: LABELS,
+        settings: Object.assign({}, DEFAULT_SETTINGS, {persistContentIndex: true}),
+        queueSave() {
+            saved.push(1);
+        },
+        contentIndex: {
+            clearDisk: async () => {
+                cleared += 1;
+                entries = 0;
+            },
+            diskStats: async () => ({available: true, entries, chars: 1000, bytes: 1500, totalBytes: 1500}),
+        },
+    };
+    const dialog = openSettingsDialog(plugin);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const toggle = dialog.element.querySelector('[data-setting="persistContentIndex"]');
+    toggle.checked = false;
+    toggle.dispatchEvent({type: "change"});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const confirm = dialogs[dialogs.length - 1];
+    assert.ok(confirm, "有关闭确认框");
+    assert.match(confirm.element.innerHTML, /2 个会话/);
+    assert.match(confirm.element.innerHTML, /1\.5 KB/);
+    assert.match(confirm.element.innerHTML, /保留旧索引/);
+    assert.equal(cleared, 0, "确认之前不能清除");
+    confirm.element.querySelector('[data-action="ok"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(cleared, 1, "确认后要一并清除旧索引");
+    const usage = dialog.element.querySelector('[data-role="content-usage"]');
+    assert.equal(usage.textContent, LABELS.contentIndexUsageNone);
+    assert.ok(saved.length >= 1);
+    dialog.destroy();
+}));
+
+test("提醒方式可在设置面板切换，默认系统通知", withEnv(async () => {
+    const saved = [];
+    const plugin = {
+        L: LABELS,
+        settings: Object.assign({}, DEFAULT_SETTINGS),
+        queueSave() {
+            saved.push(JSON.parse(JSON.stringify(plugin.settings)));
+        },
+        contentIndex: {
+            clearDisk: async () => {},
+            diskStats: async () => ({available: true, entries: 0, chars: 0, bytes: 0, totalBytes: 0}),
+        },
+    };
+    const dialog = openSettingsDialog(plugin);
+    const select = dialog.element.querySelector('[data-setting="completionNotify"]');
+    assert.ok(select, "设置面板里要有提醒方式选择");
+    assert.equal(select.querySelector("option[selected]").value, "system", "默认系统通知");
+    assert.equal(plugin.settings.completionToast, true);
+
+    select.value = "toast";
+    select.dispatchEvent({type: "change"});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(plugin.settings.completionNotify, "toast");
+    assert.equal(plugin.settings.completionToast, true, "非关闭即视为开启提醒");
+    assert.equal(saved[saved.length - 1].completionNotify, "toast");
+
+    select.value = "off";
+    select.dispatchEvent({type: "change"});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(plugin.settings.completionNotify, "off");
+    assert.equal(plugin.settings.completionToast, false);
+    assert.equal(saved[saved.length - 1].completionToast, false);
     dialog.destroy();
 }));
 

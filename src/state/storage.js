@@ -8,7 +8,13 @@
  * 保存函数必须是 async 的：saveData 返回 Promise，0.2.x 里用同步 try/catch
  * 只兜得住"调用即抛"，兜不住异步拒绝，失败会变成未处理的 Promise rejection。
  */
-import {DEFAULT_SETTINGS, SCHEMA_VERSION, STORAGE_NAME, normalizeContentScanLimit} from "../constants.js";
+import {
+    COMPLETION_NOTIFY_MODES,
+    DEFAULT_SETTINGS,
+    SCHEMA_VERSION,
+    STORAGE_NAME,
+    normalizeContentScanLimit,
+} from "../constants.js";
 
 function sanitizeIds(list) {
     const result = [];
@@ -40,6 +46,17 @@ function sanitizeSettings(raw) {
             settings[key] = raw[key];
         }
     }
+    if (!COMPLETION_NOTIFY_MODES.includes(settings.completionNotify)) {
+        settings.completionNotify = DEFAULT_SETTINGS.completionNotify;
+    }
+    // 0.4.0 只有 completionToast（true = 其他会话完成时弹思源内提示）。
+    // 升级时把它翻译成新的提醒方式：原来开启过的升级为系统通知（前台仍是思源内提示），
+    // 原来关闭的保持不提醒；只有从来没有这个字段的新安装才用默认的 system。
+    if (raw.completionNotify === undefined && typeof raw.completionToast === "boolean") {
+        settings.completionNotify = raw.completionToast ? "system" : "off";
+    }
+    // 旧字段只为降级兼容而保留，始终与新的提醒方式保持一致。
+    settings.completionToast = settings.completionNotify !== "off";
     // 数值型设置只过了 typeof，脏值照样能进来：磁盘上的 contentScanLimit
     // 可能是 0、-1、3.5 或者超出范围。它们不会让插件崩，
     // 但会让正文搜索静默失效或者一次扫几千个会话，所以统一规整。
