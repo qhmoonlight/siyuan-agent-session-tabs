@@ -478,6 +478,14 @@ export class StubElement {
         return {left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20};
     }
 
+    getClientRects() {
+        // display:none 的元素没有布局盒，浏览器返回空列表。
+        if (this.style.display === "none" || this.__computedDisplay === "none") {
+            return [];
+        }
+        return [this.getBoundingClientRect()];
+    }
+
     /** 只有测试会调用：显式指定尺寸与位置，用来模拟面板展开中/离屏等情况。 */
     setRect(left, top, width, height) {
         this.rect = {left, top, width, height};
@@ -504,14 +512,14 @@ export class StubElement {
     }
 
     matches(selector) {
-        return parseSelector(selector).some((part) => matchesPart(this, part));
+        return parseSelector(selector).some((parts) => matchesComplexSelector(this, parts));
     }
 
     closest(selector) {
-        const parts = parseSelector(selector);
+        const selectors = parseSelector(selector);
         let node = this;
         while (node && node.nodeType === 1) {
-            if (parts.some((part) => matchesPart(node, part))) {
+            if (selectors.some((parts) => matchesComplexSelector(node, parts))) {
                 return node;
             }
             node = node.parentElement;
@@ -524,14 +532,14 @@ export class StubElement {
     }
 
     querySelectorAll(selector) {
-        const parts = parseSelector(selector);
+        const selectors = parseSelector(selector);
         const result = [];
         const walk = (node) => {
             for (const child of node.childNodes) {
                 if (child.nodeType !== 1) {
                     continue;
                 }
-                if (parts.some((part) => matchesPart(child, part))) {
+                if (selectors.some((parts) => matchesComplexSelector(child, parts))) {
                     result.push(child);
                 }
                 walk(child);
@@ -551,23 +559,45 @@ export class StubElement {
 function parseSelector(selector) {
     return String(selector).split(",").map((piece) => {
         const text = piece.trim();
-        const part = {tag: "", classes: [], attrs: []};
-        const classRe = /\.([a-zA-Z0-9_-]+)/g;
-        let match;
-        while ((match = classRe.exec(text)) !== null) {
-            part.classes.push(match[1]);
+        // 支持后代组合器（以空白分隔的简单选择器序列）。目前用不到
+        // 属性值里带空格的写法，和真实浏览器一样从右往左匹配。
+        return text.split(/\s+/).filter(Boolean).map((part) => parseSimpleSelector(part));
+    }).filter((parts) => parts.length > 0);
+}
+
+function parseSimpleSelector(text) {
+    const part = {tag: "", classes: [], attrs: []};
+    const classRe = /\.([a-zA-Z0-9_-]+)/g;
+    let match;
+    while ((match = classRe.exec(text)) !== null) {
+        part.classes.push(match[1]);
+    }
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+    while ((match = attrRe.exec(text)) !== null) {
+        part.attrs.push({name: match[1], value: match[2] !== undefined ? match[2]
+            : (match[3] !== undefined ? match[3] : match[4])});
+    }
+    const tagMatch = /^([a-zA-Z][a-zA-Z0-9]*)/.exec(text);
+    if (tagMatch) {
+        part.tag = tagMatch[1].toUpperCase();
+    }
+    return part;
+}
+
+function matchesComplexSelector(element, parts) {
+    let index = parts.length - 1;
+    if (index < 0 || !matchesPart(element, parts[index])) {
+        return false;
+    }
+    index -= 1;
+    let node = element.parentElement;
+    while (index >= 0 && node) {
+        if (node.nodeType === 1 && matchesPart(node, parts[index])) {
+            index -= 1;
         }
-        const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
-        while ((match = attrRe.exec(text)) !== null) {
-            part.attrs.push({name: match[1], value: match[2] !== undefined ? match[2]
-                : (match[3] !== undefined ? match[3] : match[4])});
-        }
-        const tagMatch = /^([a-zA-Z][a-zA-Z0-9]*)/.exec(text);
-        if (tagMatch) {
-            part.tag = tagMatch[1].toUpperCase();
-        }
-        return part;
-    });
+        node = node.parentElement;
+    }
+    return index < 0;
 }
 
 function matchesPart(element, part) {

@@ -49,6 +49,10 @@ export function installGlobals() {
     // 足够断言「哪几条 Range 被挂上去了」。
     globalThis.CSS = {
         highlights: new Map(),
+        // CSS.escape 的测试替身只覆盖标识符里常见的字符；插件名是字母、数字和连字符。
+        escape(value) {
+            return String(value).replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+        },
     };
     globalThis.Highlight = class {
         constructor(...ranges) {

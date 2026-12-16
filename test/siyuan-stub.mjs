@@ -39,6 +39,7 @@ export class Dialog {
         if (this.element) {
             this.element.remove();
         }
+        this.options.destroyCallback?.(this.options);
     }
 }
 
@@ -54,6 +55,10 @@ export class Plugin {
     onunload() {}
 
     onLayoutReady() {}
+
+    openSetting() {
+        this.baseOpenSettingCalled = true;
+    }
 }
 
 export class Menu {

@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.1 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.2 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -4733,9 +4733,19 @@ function showSystemNotification(options) {
 }
 
 // src/ui/settings.js
+var activeDialog = null;
 function openSettingsDialog(plugin) {
+  if (activeDialog && activeDialog.element && activeDialog.element.isConnected && activeDialog.element.dataset?.dialogClosing !== "true") {
+    return activeDialog;
+  }
   const L = plugin.L;
   const settings = plugin.settings;
+  const gear = plugin.name ? Array.from(document.querySelectorAll(
+    `.b3-card[data-name="${CSS.escape(plugin.name)}"] [data-type="setting"]`
+  )).find((el) => el.isConnected && el.getClientRects().length > 0) || null : null;
+  if (gear && !gear.hasAttribute("tabindex")) {
+    gear.setAttribute("tabindex", "-1");
+  }
   const dialog = new import_siyuan2.Dialog({
     title: L.settings,
     width: "480px",
@@ -4767,8 +4777,18 @@ function openSettingsDialog(plugin) {
       "contentIndexUsage",
       L.contentIndexUsage,
       '<span class="agent-tabs-settings__usage" data-role="content-usage">' + L.contentIndexUsageLoading + "</span>"
-    ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>'
+    ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>',
+    destroyCallback: () => {
+      const wasActive = activeDialog === dialog;
+      if (wasActive) {
+        activeDialog = null;
+      }
+      if (wasActive && gear && gear.isConnected && gear.getClientRects().length > 0 && (typeof plugin.isAlive !== "function" || plugin.isAlive())) {
+        gear.focus({ preventScroll: true });
+      }
+    }
   });
+  activeDialog = dialog;
   const root = dialog.element;
   const diagBox = root.querySelector('[data-role="diag"]');
   const usageBox = root.querySelector('[data-role="content-usage"]');
@@ -5021,7 +5041,7 @@ var FALLBACK_LABELS = {
   untitled: "未命名会话",
   newSession: "新建会话",
   more: "更多操作",
-  settings: "标签栏设置",
+  settings: "智能体会话标签页设置",
   pin: "固定",
   unpin: "取消固定",
   openInManager: "在会话管理中定位",
@@ -5176,7 +5196,7 @@ var FALLBACK_LABELS = {
 };
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.4.1" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.4.2" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
@@ -6211,6 +6231,12 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
   }
   openSettings() {
     openSettingsDialog(this);
+  }
+  /**
+   * 思源原生设置入口：集市齿轮、顶栏菜单和原生设置窗口宿主都调用这里。
+   */
+  openSetting() {
+    return this.openSettings();
   }
   /* ---------- 快捷键 ---------- */
   applyHotkeys() {

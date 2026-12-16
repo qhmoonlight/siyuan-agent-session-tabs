@@ -1189,6 +1189,13 @@ export default class AgentSessionTabs extends Plugin {
         openSettingsDialog(this);
     }
 
+    /**
+     * 思源原生设置入口：集市齿轮、顶栏菜单和原生设置窗口宿主都调用这里。
+     */
+    openSetting() {
+        return this.openSettings();
+    }
+
     /* ---------- 快捷键 ---------- */
 
     applyHotkeys() {

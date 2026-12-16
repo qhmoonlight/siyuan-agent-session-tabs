@@ -21,9 +21,28 @@ import {
     systemNotifyPermission,
 } from "../utils/notify.js";
 
+/** 当前打开的设置对话框；重复点击齿轮或菜单只复用它。 */
+let activeDialog = null;
+
 export function openSettingsDialog(plugin) {
+    // 思源的 Dialog.destroy() 在下一轮事件循环里才移除元素；关闭动画期间的
+    // 旧对话框虽然还连着 DOM，但已经不能复用，否则刚关就点齿轮会没有反应。
+    if (activeDialog && activeDialog.element && activeDialog.element.isConnected &&
+        activeDialog.element.dataset?.dialogClosing !== "true") {
+        return activeDialog;
+    }
     const L = plugin.L;
     const settings = plugin.settings;
+    // 原生齿轮是普通 <span>，点击不会成为 activeElement；先记下它，
+    // 等思源销毁对话框时把焦点还回去。
+    const gear = plugin.name
+        ? Array.from(document.querySelectorAll(
+            `.b3-card[data-name="${CSS.escape(plugin.name)}"] [data-type="setting"]`
+        )).find((el) => el.isConnected && el.getClientRects().length > 0) || null
+        : null;
+    if (gear && !gear.hasAttribute("tabindex")) {
+        gear.setAttribute("tabindex", "-1");
+    }
 
     const dialog = new Dialog({
         title: L.settings,
@@ -69,7 +88,20 @@ export function openSettingsDialog(plugin) {
             "</div>" +
             '<pre class="agent-tabs-settings__diag" data-role="diag"></pre>' +
             "</div>",
+        destroyCallback: () => {
+            // 旧对话框关闭动画结束前可能已经打开了新对话框；这时不能再把
+            // 焦点从新对话框抢回齿轮。
+            const wasActive = activeDialog === dialog;
+            if (wasActive) {
+                activeDialog = null;
+            }
+            if (wasActive && gear && gear.isConnected && gear.getClientRects().length > 0 &&
+                (typeof plugin.isAlive !== "function" || plugin.isAlive())) {
+                gear.focus({preventScroll: true});
+            }
+        },
     });
+    activeDialog = dialog;
 
     const root = dialog.element;
     const diagBox = root.querySelector('[data-role="diag"]');

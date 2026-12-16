@@ -34,7 +34,7 @@
 - **不写入、不修改、不删除任何会话内容或笔记**。重命名与删除复用内置面板原有的交互，由你亲自确认。
 - 不发起任何外部网络请求。
 - 插件只在自身的存储中保存页签的打开列表、顺序、固定列表与设置项。
-- 若思源升级后内置面板结构发生变化，标签栏会自动隐藏而不报错，此时可在「标签栏设置 → 检查兼容性」里一键导出诊断信息（各层选择器的命中情况与 `lsSessions` 返回码），据此定位是哪一层失效后适配选择器。
+- 若思源升级后内置面板结构发生变化，标签栏会自动隐藏而不报错，此时可在「智能体会话标签页设置 → 检查兼容性」里一键导出诊断信息（各层选择器的命中情况与 `lsSessions` 返回码），据此定位是哪一层失效后适配选择器。
 
 **已知限制**：内置面板同一时刻只渲染一个会话，因此标签栏提供的是快速切换而非真正的并排显示。若某会话正在其他窗口运行，本端仍只能查看，不能接管。
 
@@ -60,7 +60,7 @@
 
 ## 设置
 
-在标签栏右侧「⋯」菜单中选择「标签栏设置」，可调整：
+在「设置 → 集市 → 已下载 → 插件」中点击本插件卡片的齿轮，或在标签栏右侧「⋯」菜单中选择「智能体会话标签页设置」，可调整：
 
 | 设置项 | 范围 | 说明 |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ git checkout 0.2.2
 
 - 页签、固定列表、未读与设置只用到会话元数据（`id`、`title`、时间戳、运行状态），唯一的持久化是插件自己的 `data/storage/petal/siyuan-agent-session-tabs/` 存储文件。
 - 从 0.4.0 起，查找器在关键词达到两个字符时会**按需**调用 `getSession` 读取候选会话的对话正文，用来做正文搜索。输入框占位提示就是这句 **搜索标题和会话内容**，规则本身放在更新日志里说明（单字只搜标题，两个字符以上才连正文一起搜）。正文只取用户提问与助手回答的文字，思考过程、工具调用与工具输出、确认与提问弹窗的载荷都不读。会话内查找条同样不扫思考过程，见更新日志。
-- 从 0.4.1 起，正文索引**默认只在内存里**：读过的会话正文不会写盘，关掉查找器就释放。只有你在「标签栏设置」里明确确认打开「保留正文索引」之后，正文才会写到插件自己的 `data/storage/petal/siyuan-agent-session-tabs/agent-session-content-v1/`，一个会话一个文件，只存用户提问与助手回答的文字。它跟插件的其他数据一样位于工作区目录内，因此**会进入思源自己的备份与云同步**；设置页会显示它的条数与占用，随时可以关掉「保留正文索引」并一并清除，或点「清除正文索引」立即删除。
+- 从 0.4.1 起，正文索引**默认只在内存里**：读过的会话正文不会写盘，关掉查找器就释放。只有你在「智能体会话标签页设置」里明确确认打开「保留正文索引」之后，正文才会写到插件自己的 `data/storage/petal/siyuan-agent-session-tabs/agent-session-content-v1/`，一个会话一个文件，只存用户提问与助手回答的文字。它跟插件的其他数据一样位于工作区目录内，因此**会进入思源自己的备份与云同步**；设置页会显示它的条数与占用，随时可以关掉「保留正文索引」并一并清除，或点「清除正文索引」立即删除。
 - 单次搜索最多扫描多少个候选**可在设置里调整**（默认 60），运行中的会话不会被主动读取。
 - 账号与密钥类信息一概不读取、不上传。
 
@@ -148,6 +148,20 @@ Second, **"all hits" and "current hit" as two tiers**. Every hit gets a light ba
 What was *not* carried over is the `CSS Custom Highlight API` itself. That route was tried: inject `::highlight()` rules into `document.head` at runtime, attach `Range` objects through `CSS.highlights`, never touch the message DOM — in theory much cleaner than mutating it. On this plugin's target nodes it reported correct counts, correct jumps and correct current-item switching, yet painted not a single pixel. The same unscoped rules do work on protyle document text, so the difference has to sit at the rendering boundary. The final implementation wraps hits in `<mark>` instead. Both attempts are documented in the 0.4.0 changelog.
 
 ## 更新日志
+
+<div>
+<details open>
+<summary><strong>0.4.2（2026-12-16）</strong></summary>
+<h4>新增</h4>
+<ul>
+<li><strong>集市卡片新增原生设置齿轮</strong>：在「设置 → 集市 → 已下载 → 插件」里，本插件卡片现在会显示齿轮。点击后打开现有的「智能体会话标签页设置」对话框；标签栏「⋯」里的同名入口保留，两处共用同一份设置界面与文案。</li>
+<li><strong>更稳妥的设置窗口</strong>：重复打开只保留一个设置对话框；关闭后焦点回到齿轮；对话框关闭动画期间再次打开也不会复用旧窗口。</li>
+</ul>
+<h4>兼容</h4>
+<ul>
+<li>通过覆写思源原生 <code>openSetting()</code> 接入，集市齿轮、顶栏插件菜单与原生设置窗口宿主都走这个入口；最低思源版本仍为 3.8.12。</li>
+</ul>
+</details>
 
 <div>
 <details open>
@@ -189,7 +203,7 @@ What was *not* carried over is the `CSS Custom Highlight API` itself. That route
 <h4>说明</h4>
 <ul>
 <li><strong>正文只读</strong>：正文通过本地 <code>/api/ai/agent/getSession</code> 按需读取，只会用来做搜索，不改会话数据。</li>
-<li><strong>一次只扫有限个候选</strong>：为了不让一次搜索拖爆大工作区，单次扫描的候选数有上限，默认 60，超出的在状态区明说已跳过，缩小筛选范围或多输入几个字可以扫到其他会话。这个上限可以在「标签栏设置」里改（1～500）：机器快、会话标题区分度高的话放宽一点能搜得更全；反过来调小可以更快出结果。只搜索你输入的连续字串，不做分词、不做语义匹配。</li>
+<li><strong>一次只扫有限个候选</strong>：为了不让一次搜索拖爆大工作区，单次扫描的候选数有上限，默认 60，超出的在状态区明说已跳过，缩小筛选范围或多输入几个字可以扫到其他会话。这个上限可以在「智能体会话标签页设置」里改（1～500）：机器快、会话标题区分度高的话放宽一点能搜得更全；反过来调小可以更快出结果。只搜索你输入的连续字串，不做分词、不做语义匹配。</li>
 <li><strong>只索引对话文字</strong>：用户提问和助手回答会被索引，思考过程、工具调用与工具输出、确认与提问弹窗的内容不会。拒绝对外发送任何请求，仍然只访问本地接口。</li>
 <li><strong>运行中的会话</strong>：正在跑的会话不会被主动读取；之前缓存过的内容如果已经过时，命中条目会标上“内容可能已更新”。</li>
 <li><strong>正文索引落盘，按需读取</strong>：读取过的会话正文会写到插件自己的存储目录（<code>agent-session-content-v1/</code>），一个会话一个文件，外加一份只含元数据的清单。重开查找器、甚至重启思源之后，第一次正文搜索直接读本地文件，不用再走 <code>getSession</code>。因为这份内容在工作区目录里，会跟着进入思源自己的备份与云同步；不想要就在设置里关掉「保留正文索引」，或点「清除正文索引」立即删除。</li>

@@ -10,7 +10,7 @@ const FALLBACK_LABELS = {
     untitled: "未命名会话",
     newSession: "新建会话",
     more: "更多操作",
-    settings: "标签栏设置",
+    settings: "智能体会话标签页设置",
     pin: "固定",
     unpin: "取消固定",
     openInManager: "在会话管理中定位",
