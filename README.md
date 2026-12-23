@@ -114,7 +114,7 @@
 ## 兼容性
 
 - 最低思源版本：3.8.12（在该版本上核对过内置面板结构）
-- 0.5.1 的真实环境复测记录见仓库根目录 `SMOKE-TEST-0.5.1.md`；0.5.0 的完整冒烟记录保留在 `SMOKE-TEST-0.5.0.md`。本次发布验收以当前最新版思源 3.9.0 为准，已在 Linux 桌面端与移动端（浏览器移动端界面）复测；3.8.12 的历史测试结果仅作参考。
+- 0.5.2 的发布复测与 0.5.1 的真实环境复测记录分别见仓库根目录 `SMOKE-TEST-0.5.2.md` 和 `SMOKE-TEST-0.5.1.md`；0.5.0 的完整冒烟记录保留在 `SMOKE-TEST-0.5.0.md`。本次发布验收以当前最新版思源 3.9.0 为准，已在 Linux 桌面端与移动端（浏览器移动端界面）复测；3.8.12 的历史测试结果仅作参考。
 - 前端：桌面端、浏览器桌面端与浏览器移动端为验证目标；桌面窗口前端共用桌面端实现。移动端仅带窄屏折叠与设置布局适配，未在真实移动客户端实测，不作为已验证支持对外陈述。
 
 ## 开发与测试
@@ -142,7 +142,7 @@ npm test
 
 也可以单独运行某一份，例如 `node --test test/upgrade-050.test.js`。测试覆盖数据同步链路、渲染与可访问性、切换与原生适配、正文搜索与索引、查找条、完成提醒、设置入口，以及 0.5.0 新增的快捷键作用域/改键、通知权限状态与回退、固定统一原生置顶、撤销关闭、兼容性提示、诊断分类与 ARIA 关系（`test/upgrade-050.test.js` 14 项）；当前共 17 份测试文件、260 项用例。DOM 部分用 `test/dom-stub.js` 里手写的极简 DOM 实现，不依赖 jsdom。
 
-测试不启动思源，所有原生交互都在桩里模拟，因此测的是插件的逻辑与 DOM 行为，不是思源本身。真实桌面端与移动端的复测结果单独记录在 `SMOKE-TEST-0.5.1.md`。
+测试不启动思源，所有原生交互都在桩里模拟，因此测的是插件的逻辑与 DOM 行为，不是思源本身。真实桌面端与移动端的复测结果单独记录在 `SMOKE-TEST-0.5.1.md` 与 `SMOKE-TEST-0.5.2.md`。
 
 发布包用根目录的 `build_zip.py` 生成到 `dist/package.zip`（打包前自动校验构建一致性，并固定条目顺序与时间戳以便核对 sha256）：
 
@@ -189,6 +189,24 @@ Second, **"all hits" and "current hit" as two tiers**. Every hit gets a light ba
 What was *not* carried over is the `CSS Custom Highlight API` itself. That route was tried: inject `::highlight()` rules into `document.head` at runtime, attach `Range` objects through `CSS.highlights`, never touch the message DOM — in theory much cleaner than mutating it. On this plugin's target nodes it reported correct counts, correct jumps and correct current-item switching, yet painted not a single pixel. The same unscoped rules do work on protyle document text, so the difference has to sit at the rendering boundary. The final implementation wraps hits in `<mark>` instead. Both attempts are documented in the 0.4.0 changelog.
 
 ## 更新日志
+
+<div>
+<details open>
+<summary><strong>0.5.2（2026-12-23）</strong></summary>
+<h4>修复</h4>
+<ul>
+<li><strong>会话重命名后标签栏即时刷新</strong>：在原生会话管理的「重命名」输入框中回车、失焦或提交修改后，标签栏立即刷新会话标题，不再等待下一轮状态轮询；原生重命名浮层的交互保持原有行为。</li>
+</ul>
+<h4>发布说明</h4>
+<ul>
+<li>集市已上架版本为 0.5.1，按集市校验规则更新包必须提高语义化版本号；本次以 0.5.2 重新发布同一修复。</li>
+</ul>
+<h4>验证</h4>
+<ul>
+<li>思源 3.9.0 桌面端复测通过；自动化测试 260 项、构建检查与发布包校验通过，详见 <code>SMOKE-TEST-0.5.2.md</code>。</li>
+</ul>
+</details>
+</div>
 
 <div>
 <details open>

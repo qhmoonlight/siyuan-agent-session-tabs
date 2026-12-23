@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.5.1 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.5.2 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -5942,7 +5942,7 @@ function row(setting, label, control) {
 }
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.5.1" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.5.2" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var PANEL_WAIT_MS = 8e3;
