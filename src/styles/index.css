@@ -347,58 +347,353 @@
     100% { background: transparent; }
 }
 
-/* 设置面板 */
-.agent-tabs-settings {
+/* 设置面板：宽屏左侧分类导航 + 右侧分组卡片，窄屏改为顶部横向分类 + 单列滚动 */
+.agent-tabs-settings-dialog .b3-dialog__container,
+.agent-tabs-settings-dialog__container {
+    width: min(860px, calc(100vw - 28px)) !important;
+    max-width: calc(100vw - 28px) !important;
+}
+
+.b3-dialog__content.agent-tabs-settings {
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    min-height: 0;
+    max-width: 100%;
+    overflow: hidden;
+    box-sizing: border-box;
+}
+
+.agent-tabs-settings__layout {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    max-width: 100%;
+    height: min(640px, calc(100vh - 170px));
+    height: min(640px, calc(100dvh - 170px));
+    overflow: hidden;
+}
+
+.agent-tabs-settings__nav {
+    flex: 0 0 156px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    box-sizing: border-box;
+    padding: 14px 8px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    background-color: var(--b3-theme-surface);
+    border-right: 1px solid var(--b3-border-color);
+}
+
+.agent-tabs-settings__nav-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--b3-theme-on-surface);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.agent-tabs-settings__nav-item:hover {
+    background-color: var(--b3-theme-surface-lighter);
+}
+
+.agent-tabs-settings__nav-item.is-active {
+    background-color: var(--b3-theme-primary-lightest, rgba(53, 120, 246, .14));
+    color: var(--b3-theme-primary);
+    font-weight: 500;
+}
+
+.agent-tabs-settings__nav-item:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: -2px;
+}
+
+.agent-tabs-settings__nav-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 16px;
+    width: 16px;
+    height: 16px;
+}
+
+.agent-tabs-settings__nav-icon svg {
+    display: block;
+    width: 16px;
+    height: 16px;
+}
+
+.agent-tabs-settings__panels {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    box-sizing: border-box;
+    padding: 16px 18px 18px;
+}
+
+.agent-tabs-settings__pane {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    max-height: calc(100vh - 160px);
-    overflow-y: auto;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.agent-tabs-settings__pane[hidden] {
+    display: none;
+}
+
+.agent-tabs-settings__pane:focus-visible {
+    outline: 2px solid var(--b3-theme-primary);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+.agent-tabs-settings__pane-title {
+    margin: 0 0 2px;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--b3-theme-on-background);
+}
+
+.agent-tabs-settings__group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 12px 14px;
+    box-sizing: border-box;
+    border: 1px solid var(--b3-theme-surface-lighter);
+    border-radius: var(--b3-border-radius-b, 8px);
+    background-color: var(--b3-theme-surface, #fff);
 }
 
 .agent-tabs-settings__row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    min-width: 0;
+    max-width: 100%;
 }
 
 .agent-tabs-settings__label {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 13px;
+    line-height: 1.5;
     color: var(--b3-theme-on-background);
+    overflow-wrap: anywhere;
+}
+
+.agent-tabs-settings__row > .b3-text-field {
+    flex: 0 1 110px;
+    width: 110px;
+    max-width: 100%;
+    min-width: 0;
+    margin-left: auto;
+    box-sizing: border-box;
+    text-align: right;
+}
+
+.agent-tabs-settings__row > .b3-select {
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0;
+    margin-left: auto;
+}
+
+.agent-tabs-settings__row > .b3-switch {
+    flex-shrink: 0;
+    margin-left: auto;
 }
 
 .agent-tabs-settings__hint {
-    margin-top: 4px;
-    padding-top: 8px;
-    border-top: 1px solid var(--b3-border-color);
+    margin: 0;
+    padding: 9px 11px;
+    max-width: 100%;
+    box-sizing: border-box;
+    border-radius: var(--b3-border-radius, 6px);
+    background-color: var(--b3-theme-surface-lighter);
     font-size: 12px;
     line-height: 1.6;
     color: var(--b3-theme-on-surface);
-    opacity: .72;
+    opacity: .82;
+    overflow-wrap: anywhere;
+}
+
+.agent-tabs-settings__hint:empty {
+    display: none;
 }
 
 /* 兼容性诊断 */
 .agent-tabs-settings__actions {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--b3-border-color);
+    min-width: 0;
+    padding-top: 0;
+}
+
+.agent-tabs-settings__actions:empty {
+    display: none;
+}
+
+.agent-tabs-settings__actions .b3-button {
+    flex: 0 1 auto;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 .agent-tabs-settings__diag {
     margin: 0;
     padding: 8px 10px;
-    max-height: 220px;
+    max-width: 100%;
+    max-height: 420px;
     overflow: auto;
+    box-sizing: border-box;
     border-radius: var(--b3-border-radius);
-    background: var(--b3-theme-surface);
+    background: var(--b3-theme-background);
     font-family: var(--b3-font-family-code, monospace);
     font-size: 12px;
     line-height: 1.6;
     white-space: pre-wrap;
-    word-break: break-all;
+    word-break: break-word;
+    overflow-wrap: anywhere;
     color: var(--b3-theme-on-surface);
+}
+
+.agent-tabs-settings__diag:empty {
+    display: none;
+}
+
+.agent-tabs-settings__hotkey-control {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-width: 0;
+    max-width: 100%;
+    margin-left: auto;
+}
+
+.agent-tabs-settings__hotkey {
+    padding: 2px 6px;
+    border-radius: 4px;
+    background-color: var(--b3-theme-surface-lighter);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: nowrap;
+}
+
+.agent-tabs-settings__hotkey-control .b3-button {
+    flex-shrink: 0;
+    min-height: 24px;
+    padding: 2px 6px;
+    line-height: 1.4;
+}
+
+@media (max-width: 640px) {
+    .agent-tabs-settings-dialog .b3-dialog__container,
+    .agent-tabs-settings-dialog__container {
+        width: calc(100vw - 12px) !important;
+        max-width: calc(100vw - 12px) !important;
+        max-height: calc(100dvh - 12px) !important;
+    }
+
+    .agent-tabs-settings__layout {
+        flex-direction: column;
+        height: min(72dvh, 700px);
+    }
+
+    .agent-tabs-settings__nav {
+        flex: 0 0 auto;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+        padding: 8px 10px;
+        overflow-x: hidden;
+        overflow-y: visible;
+        border-right: 0;
+        border-bottom: 1px solid var(--b3-border-color);
+    }
+
+    .agent-tabs-settings__nav::-webkit-scrollbar {
+        display: none;
+    }
+
+    .agent-tabs-settings__nav-item {
+        flex: 0 0 auto;
+        width: auto;
+        padding: 6px 10px;
+    }
+
+    .agent-tabs-settings__panels {
+        padding: 12px;
+    }
+
+    .agent-tabs-settings__group {
+        padding: 10px 12px;
+    }
+
+    .agent-tabs-settings__pane-title {
+        font-size: 13px;
+    }
+
+    .agent-tabs-settings__diag {
+        max-height: 220px;
+    }
+}
+
+@media (max-width: 420px) {
+    .agent-tabs-settings__nav-icon {
+        display: none;
+    }
+
+    .agent-tabs-settings__nav-item {
+        padding: 6px 6px;
+        font-size: 12px;
+    }
+
+    .agent-tabs-settings__row > .b3-text-field,
+    .agent-tabs-settings__row > .b3-select {
+        flex: 1 1 100%;
+        width: 100%;
+        max-width: 100%;
+    }
+
+    .agent-tabs-settings__row > .agent-tabs-settings__hotkey-control {
+        flex: 1 1 100%;
+        justify-content: flex-start;
+    }
+
+    .agent-tabs-settings__actions .b3-button {
+        flex: 1 1 auto;
+    }
 }
 
 /* 移动端与窄屏：只保栏高与按钮基线，不缩图标；页签本身仍按原样压缩 */

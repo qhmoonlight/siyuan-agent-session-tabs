@@ -2,20 +2,6 @@
 
 为思源笔记内置的「AI 智能体」面板添加一条会话标签栏，用于在多个会话之间快速切换。
 
-## 界面预览
-
-| 标签栏 | 右键菜单 |
-| --- | --- |
-| ![会话标签栏](assets/tabbar.png) | ![页签右键菜单](assets/context-menu.png) |
-| 设置页 | 会话内查找条 |
-| ![智能体会话标签页设置](assets/settings.png) | ![会话内查找条](assets/find-bar.png) |
-
-窄屏下面板宽度不足时自动折叠为下拉入口：
-
-![窄屏折叠](assets/narrow.png)
-
-截图来自思源笔记 3.9.0（Linux 桌面端）中实际安装的 0.5.0 插件。
-
 ## 快速开始
 
 1. 打开「设置 → 集市 → 插件」，搜索「智能体」或「Agent」，安装并启用「智能体会话标签页」。
@@ -74,7 +60,7 @@
 - 插件只在自身的存储中保存页签的打开列表、顺序、固定列表副本、最近关闭历史副本与设置项。
 - 若思源升级后内置面板结构发生变化，标签栏挂载失败或等待面板超时会显示一次非阻断的兼容性提示（每个思源版本一次），可在「智能体会话标签页设置 → 检查兼容性」里一键导出诊断信息（各层选择器的命中情况、`lsSessions` 返回码、通知回退原因等），据此定位是哪一层失效后适配选择器。
 
-**已知限制**：内置面板同一时刻只渲染一个会话，因此标签栏提供的是快速切换而非真正的并排显示。若某会话正在其他窗口运行，本端仍只能查看，不能接管。移动端与浏览器移动端尚未实测，插件清单虽保留这些前端声明，但不应视为已验证支持。系统通知需要 Electron/浏览器环境授予通知权限；桌面端在权限被拒绝或环境不提供通知接口时会明确回退为思源内提示。
+**已知限制**：内置面板同一时刻只渲染一个会话，因此标签栏提供的是快速切换而非真正的并排显示。若某会话正在其他窗口运行，本端仍只能查看，不能接管。移动端客户端尚未实测，浏览器移动端已在思源 3.9.0 的移动 Web 界面中复测设置布局；插件清单虽保留这些前端声明，但不应视为已验证支持。系统通知需要 Electron/浏览器环境授予通知权限；桌面端在权限被拒绝或环境不提供通知接口时会明确回退为思源内提示。
 
 ## 正文索引默认不落盘
 
@@ -128,8 +114,8 @@
 ## 兼容性
 
 - 最低思源版本：3.8.12（在该版本上核对过内置面板结构）
-- 0.5.0 的真实环境冒烟记录见仓库根目录 `SMOKE-TEST-0.5.0.md`（包含思源版本、前端类型、测试步骤与结果）；本次发布验收以当前最新版思源 3.9.0 为准，已在 Linux 桌面端与浏览器桌面端实测；记录中也保留了 3.8.12 的历史测试结果供参考。
-- 前端：桌面端与浏览器桌面端为验证目标；桌面窗口前端共用桌面端实现。移动端与浏览器移动端仅带窄屏折叠适配，尚未实测，不作为已验证支持对外陈述。
+- 0.5.1 的真实环境复测记录见仓库根目录 `SMOKE-TEST-0.5.1.md`；0.5.0 的完整冒烟记录保留在 `SMOKE-TEST-0.5.0.md`。本次发布验收以当前最新版思源 3.9.0 为准，已在 Linux 桌面端与移动端（浏览器移动端界面）复测；3.8.12 的历史测试结果仅作参考。
+- 前端：桌面端、浏览器桌面端与浏览器移动端为验证目标；桌面窗口前端共用桌面端实现。移动端仅带窄屏折叠与设置布局适配，未在真实移动客户端实测，不作为已验证支持对外陈述。
 
 ## 开发与测试
 
@@ -156,7 +142,7 @@ npm test
 
 也可以单独运行某一份，例如 `node --test test/upgrade-050.test.js`。测试覆盖数据同步链路、渲染与可访问性、切换与原生适配、正文搜索与索引、查找条、完成提醒、设置入口，以及 0.5.0 新增的快捷键作用域/改键、通知权限状态与回退、固定统一原生置顶、撤销关闭、兼容性提示、诊断分类与 ARIA 关系（`test/upgrade-050.test.js` 14 项）；当前共 17 份测试文件、257 项用例。DOM 部分用 `test/dom-stub.js` 里手写的极简 DOM 实现，不依赖 jsdom。
 
-测试不启动思源，所有原生交互都在桩里模拟，因此测的是插件的逻辑与 DOM 行为，不是思源本身。真实桌面端的冒烟结果单独记录在 `SMOKE-TEST-0.5.0.md`。
+测试不启动思源，所有原生交互都在桩里模拟，因此测的是插件的逻辑与 DOM 行为，不是思源本身。真实桌面端与移动端的复测结果单独记录在 `SMOKE-TEST-0.5.1.md`。
 
 发布包用根目录的 `build_zip.py` 生成到 `dist/package.zip`（打包前自动校验构建一致性，并固定条目顺序与时间戳以便核对 sha256）：
 
@@ -203,6 +189,22 @@ Second, **"all hits" and "current hit" as two tiers**. Every hit gets a light ba
 What was *not* carried over is the `CSS Custom Highlight API` itself. That route was tried: inject `::highlight()` rules into `document.head` at runtime, attach `Range` objects through `CSS.highlights`, never touch the message DOM — in theory much cleaner than mutating it. On this plugin's target nodes it reported correct counts, correct jumps and correct current-item switching, yet painted not a single pixel. The same unscoped rules do work on protyle document text, so the difference has to sit at the rendering boundary. The final implementation wraps hits in `<mark>` instead. Both attempts are documented in the 0.4.0 changelog.
 
 ## 更新日志
+
+<div>
+<details open>
+<summary><strong>0.5.1（2026-12-23）</strong></summary>
+<h4>变更</h4>
+<ul>
+<li><strong>设置面板布局重构</strong>：设置窗口改为左侧分类导航（通用 / 提醒通知 / 正文索引 / 快捷键 / 诊断）与右侧分组卡片，原有设置项与操作全部保留；窄屏改为顶部分类与单列布局，输入框、下拉框和快捷键控件自动适配窄宽，内容过高时可滚动。</li>
+<li><strong>PC 端诊断区域加高</strong>：诊断输出区域最大高度由 220px 提高到 420px，可一次显示更多诊断内容；移动端仍保持 220px。</li>
+<li><strong>文档清理</strong>：移除 README 的「界面预览」章节及其配图，并清理相关引用。</li>
+</ul>
+<h4>验证</h4>
+<ul>
+<li>思源 3.9.0 桌面端与移动端（浏览器移动端界面）复测通过；自动化测试 257 项、构建检查与发布包校验通过，详见 <code>SMOKE-TEST-0.5.1.md</code>。</li>
+</ul>
+</details>
+</div>
 
 <div>
 <details open>

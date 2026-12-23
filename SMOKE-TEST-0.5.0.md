@@ -22,10 +22,8 @@
 | 通知（M1） | `Notification.permission = granted`；点“测试通知”实际构造了 `Notification`（标题“Agent Session Tabs 测试通知”，正文“这是一条测试通知；看到它说明系统通知可用。”）；未在加载/刷新时自动请求权限 |
 | 快捷键忽略规则（M2） | 真实编辑器（contenteditable）聚焦时按 Ctrl+Alt+W 不关闭标签页；设置对话框打开时按 Ctrl+Alt+W 不关闭标签页；输入法合成期间（合成事件）不响应快捷键，合成结束后恢复响应 |
 | 兼容性提示（M4） | 本环境正常，未出现选择器/面板缺失提示；单元测试覆盖两种提示与“每个内核版本一次” |
-| 窄屏折叠 | 通过临时将右停靠栏宽度变窄（不改用户设置）观察到页签折叠为下拉；截图 `assets/narrow.png` |
+| 窄屏折叠 | 通过临时将右停靠栏宽度变窄（不改用户设置）观察到页签折叠为下拉 |
 | 控制台 | 无 error；仅出现已解释的 warning：`[agent-tabs] instance-unsaved 面板实例的 sessionId 不在会话列表里（未保存的新会话？），暂时改用兜底判断： <id>`（原生刷新/重建空会话导致，属预期兜底） |
-
-截图（`assets/`，均来自本环境真实界面）：`tabbar.png`、`context-menu.png`、`find-bar.png`、`settings.png`、`narrow.png`。
 
 ## 2. 思源 3.9.0 · 浏览器桌面端（思源 Web 界面，Chrome Headless，工作区 MyNotes）
 

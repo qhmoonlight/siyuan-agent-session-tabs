@@ -225,5 +225,11 @@
   "diagNotifyEffectiveSystem": "后台系统通知 / 前台思源内提示",
   "diagNotifyEffectiveFallback": "回退为思源内提示（后台可能不可见）",
   "diagNotifyEffectiveToast": "仅思源内提示",
-  "diagNotifyEffectiveOff": "不提醒"
+  "diagNotifyEffectiveOff": "不提醒",
+  "settingsNavLabel": "设置分类",
+  "settingsNavGeneral": "通用",
+  "settingsNavNotify": "提醒通知",
+  "settingsNavContent": "正文索引",
+  "settingsNavHotkeys": "快捷键",
+  "settingsNavDiagnostics": "诊断"
 }

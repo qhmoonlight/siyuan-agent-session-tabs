@@ -225,5 +225,11 @@
   "diagNotifyEffectiveSystem": "system in background / toast in foreground",
   "diagNotifyEffectiveFallback": "in-app toast fallback (may be invisible in background)",
   "diagNotifyEffectiveToast": "in-app toast only",
-  "diagNotifyEffectiveOff": "off"
+  "diagNotifyEffectiveOff": "off",
+  "settingsNavLabel": "Settings sections",
+  "settingsNavGeneral": "General",
+  "settingsNavNotify": "Notifications",
+  "settingsNavContent": "Content index",
+  "settingsNavHotkeys": "Shortcuts",
+  "settingsNavDiagnostics": "Diagnostics"
 }

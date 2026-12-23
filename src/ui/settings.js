@@ -33,6 +33,8 @@ import {FALLBACK_LABELS} from "../utils/labels.js";
 
 /** 当前打开的设置对话框；重复点击齿轮或菜单只复用它。 */
 let activeDialog = null;
+/** 每开一次设置对话框都生成独立的 ARIA id，避免关闭动画期间出现重复 id。 */
+let settingsDialogSeq = 0;
 
 export function openSettingsDialog(plugin) {
     // 思源的 Dialog.destroy() 在下一轮事件循环里才移除元素；关闭动画期间的
@@ -54,69 +56,11 @@ export function openSettingsDialog(plugin) {
         gear.setAttribute("tabindex", "-1");
     }
 
+    const dialogId = "agent-tabs-settings-" + (++settingsDialogSeq);
     const dialog = new Dialog({
         title: L.settings,
-        width: "480px",
-        content: '<div class="b3-dialog__content agent-tabs-settings">' +
-            row("pollInterval", L.pollInterval,
-                '<input class="b3-text-field b3-text-field--text" data-setting="pollInterval"' +
-                ' type="number" min="' + SETTINGS_LIMITS.pollInterval[0] + '"' +
-                ' max="' + SETTINGS_LIMITS.pollInterval[1] + '" step="5"' +
-                ' value="' + settings.pollInterval + '">') +
-            row("maxTabWidth", L.maxTabWidth,
-                '<input class="b3-text-field b3-text-field--text" data-setting="maxTabWidth"' +
-                ' type="number" min="' + SETTINGS_LIMITS.maxTabWidth[0] + '"' +
-                ' max="' + SETTINGS_LIMITS.maxTabWidth[1] + '" step="8"' +
-                ' value="' + settings.maxTabWidth + '">') +
-            row("hotkeys", L.hotkeys,
-                '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' +
-                (settings.hotkeys ? " checked" : "") + ">") +
-            row("completionNotify", L.completionNotify,
-                '<select class="b3-select fn__flex-center" data-setting="completionNotify">' +
-                notifyOption("system", L.completionNotifySystem, settings.completionNotify) +
-                notifyOption("toast", L.completionNotifyToast, settings.completionNotify) +
-                notifyOption("off", L.completionNotifyOff, settings.completionNotify) +
-                "</select>") +
-            '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' +
-            row("notifyStatus", L.notifyStatus,
-                '<span class="agent-tabs-settings__usage" data-role="notify-status"></span>') +
-            '<div class="agent-tabs-settings__hint" data-role="notify-effective"></div>' +
-            '<div class="agent-tabs-settings__actions" data-role="notify-actions"></div>' +
-            row("contentScanLimit", L.contentScanLimit,
-                '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit"' +
-                ' type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '"' +
-                ' max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1"' +
-                ' value="' + settings.contentScanLimit + '">') +
-            row("persistContentIndex", L.persistContentIndex,
-                '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex"' +
-                ' type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">") +
-            '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" +
-            row("contentIndexUsage", L.contentIndexUsage,
-                '<span class="agent-tabs-settings__usage" data-role="content-usage">' +
-                L.contentIndexUsageLoading + "</span>") +
-            '<div class="agent-tabs-settings__section">' +
-            '<div class="agent-tabs-settings__section-title">' + L.hotkeySettings + "</div>" +
-            '<div class="agent-tabs-settings__hint" data-role="hotkey-hint">' +
-            L.arrowHint + "<br>" + L.hotkeyScopeHint + "</div>" +
-            row("hotkeyScope", L.hotkeyScope,
-                '<select class="b3-select fn__flex-center" data-setting="hotkeyScope">' +
-                '<option value="visible"' + (settings.hotkeyScope === "visible" ? " selected" : "") + ">" +
-                L.hotkeyScopeVisible + "</option>" +
-                '<option value="panel"' + (settings.hotkeyScope === "panel" ? " selected" : "") + ">" +
-                L.hotkeyScopePanel + "</option></select>") +
-            HOTKEY_DEFINITIONS.map((definition) => hotkeyRow(definition, settings, L)).join("") +
-            '<div class="agent-tabs-settings__actions">' +
-            '<button class="b3-button b3-button--outline" data-action="reset-hotkeys">' + L.hotkeyReset + "</button>" +
-            '<button class="b3-button b3-button--outline" data-action="hotkey-help">' + L.hotkeyHelp + "</button>" +
-            "</div></div>" +
-            '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + "</div>" +
-            '<div class="agent-tabs-settings__actions">' +
-            '<button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + "</button>" +
-            '<button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + "</button>" +
-            '<button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + "</button>" +
-            "</div>" +
-            '<pre class="agent-tabs-settings__diag" data-role="diag"></pre>' +
-            "</div>",
+        width: "860px",
+        content: buildSettingsContent(settings, L, dialogId),
         destroyCallback: () => {
             // 旧对话框关闭动画结束前可能已经打开了新对话框；这时不能再把
             // 焦点从新对话框抢回齿轮。
@@ -136,6 +80,68 @@ export function openSettingsDialog(plugin) {
     activeDialog = dialog;
 
     const root = dialog.element;
+    root.classList.add("agent-tabs-settings-dialog");
+    const dialogContainer = root.classList.contains("b3-dialog__container")
+        ? root
+        : root.querySelector(".b3-dialog__container");
+    if (dialogContainer) {
+        dialogContainer.classList.add("agent-tabs-settings-dialog__container");
+    }
+    const navItems = Array.from(root.querySelectorAll("[data-settings-nav]"));
+    const panes = Array.from(root.querySelectorAll("[data-settings-pane]"));
+
+    /** 切换设置分类：只显示当前分类的内容区，所有控件仍保留在 DOM 中。 */
+    const activatePane = (name) => {
+        const targetName = navItems.some((item) => item.getAttribute("data-settings-nav") === name)
+            ? name
+            : (navItems[0] ? navItems[0].getAttribute("data-settings-nav") : "");
+        for (const item of navItems) {
+            const active = item.getAttribute("data-settings-nav") === targetName;
+            item.classList.toggle("is-active", active);
+            item.setAttribute("aria-selected", active ? "true" : "false");
+            item.setAttribute("tabindex", active ? "0" : "-1");
+        }
+        for (const pane of panes) {
+            const active = pane.getAttribute("data-settings-pane") === targetName;
+            pane.classList.toggle("is-active", active);
+            pane.hidden = !active;
+        }
+    };
+
+    const onNavKeydown = (event) => {
+        const target = event.target instanceof Element
+            ? event.target.closest("[data-settings-nav]")
+            : null;
+        if (!target || !navItems.length) {
+            return;
+        }
+        const index = navItems.indexOf(target);
+        if (index < 0) {
+            return;
+        }
+        let nextIndex = index;
+        if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+            nextIndex = (index - 1 + navItems.length) % navItems.length;
+        } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            nextIndex = (index + 1) % navItems.length;
+        } else if (event.key === "Home") {
+            nextIndex = 0;
+        } else if (event.key === "End") {
+            nextIndex = navItems.length - 1;
+        } else {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        const next = navItems[nextIndex];
+        activatePane(next.getAttribute("data-settings-nav"));
+        if (typeof next.focus === "function") {
+            next.focus();
+        }
+    };
+    root.addEventListener("keydown", onNavKeydown);
+    activatePane("general");
+
     const diagBox = root.querySelector('[data-role="diag"]');
     const usageBox = root.querySelector('[data-role="content-usage"]');
     const notifyHint = root.querySelector('[data-role="notify-hint"]');
@@ -313,6 +319,13 @@ export function openSettingsDialog(plugin) {
     };
 
     root.addEventListener("click", async (event) => {
+        const navTarget = event.target instanceof Element
+            ? event.target.closest("[data-settings-nav]")
+            : null;
+        if (navTarget) {
+            activatePane(navTarget.getAttribute("data-settings-nav"));
+            return;
+        }
         const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
         if (!target) {
             return;
@@ -540,6 +553,132 @@ export function openSettingsDialog(plugin) {
     void renderUsage();
 
     return dialog;
+}
+
+/** 设置分类图标：纯内联 SVG，跟随思源主题色，不依赖外部资源。 */
+const SETTINGS_ICONS = {
+    general: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
+    notify: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 7-2.5 8.5h17C20.5 16 18 15 18 9z"/><path d="M10 21h4"/></svg>',
+    content: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5M9 12h6M9 16h6"/></svg>',
+    hotkeys: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/></svg>',
+    diagnostics: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
+};
+
+/**
+ * 设置面板内容：宽屏为左侧分类导航 + 右侧分类内容卡片，窄屏由 CSS 切成
+ * 顶部横向分类 + 单列滚动。所有控件始终保留在 DOM 中，切换分类只切换
+ * hidden / is-active，既有设置逻辑与测试选择器保持不变。
+ */
+function buildSettingsContent(settings, L, prefix) {
+    const navButton = (id, label, active) =>
+        '<button type="button" class="agent-tabs-settings__nav-item' + (active ? " is-active" : "") + '"' +
+        ' id="' + prefix + '-tab-' + id + '" data-settings-nav="' + id + '" role="tab"' +
+        ' aria-selected="' + (active ? "true" : "false") + '" aria-controls="' + prefix + '-pane-' + id + '"' +
+        ' tabindex="' + (active ? "0" : "-1") + '">' +
+        '<span class="agent-tabs-settings__nav-icon" aria-hidden="true">' + SETTINGS_ICONS[id] + '</span>' +
+        '<span>' + label + '</span></button>';
+
+    const pane = (id, title, body) =>
+        '<section class="agent-tabs-settings__pane" id="' + prefix + '-pane-' + id + '"' +
+        ' data-settings-pane="' + id + '" role="tabpanel" aria-labelledby="' + prefix + '-tab-' + id + '"' +
+        ' tabindex="0">' +
+        '<h3 class="agent-tabs-settings__pane-title">' + title + '</h3>' + body + '</section>';
+
+    const general = pane("general", L.settingsNavGeneral,
+        '<div class="agent-tabs-settings__group">' +
+        row("pollInterval", L.pollInterval,
+            '<input class="b3-text-field b3-text-field--text" data-setting="pollInterval"' +
+            ' type="number" min="' + SETTINGS_LIMITS.pollInterval[0] + '"' +
+            ' max="' + SETTINGS_LIMITS.pollInterval[1] + '" step="5"' +
+            ' value="' + settings.pollInterval + '">') +
+        row("maxTabWidth", L.maxTabWidth,
+            '<input class="b3-text-field b3-text-field--text" data-setting="maxTabWidth"' +
+            ' type="number" min="' + SETTINGS_LIMITS.maxTabWidth[0] + '"' +
+            ' max="' + SETTINGS_LIMITS.maxTabWidth[1] + '" step="8"' +
+            ' value="' + settings.maxTabWidth + '">') +
+        "</div>" +
+        '<div class="agent-tabs-settings__hint">' + L.hint + "</div>");
+
+    const notify = pane("notify", L.settingsNavNotify,
+        '<div class="agent-tabs-settings__group">' +
+        row("completionNotify", L.completionNotify,
+            '<select class="b3-select fn__flex-center" data-setting="completionNotify">' +
+            notifyOption("system", L.completionNotifySystem, settings.completionNotify) +
+            notifyOption("toast", L.completionNotifyToast, settings.completionNotify) +
+            notifyOption("off", L.completionNotifyOff, settings.completionNotify) +
+            "</select>") +
+        "</div>" +
+        '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' +
+        '<div class="agent-tabs-settings__group">' +
+        row("notifyStatus", L.notifyStatus,
+            '<span class="agent-tabs-settings__usage" data-role="notify-status"></span>') +
+        '<div class="agent-tabs-settings__hint" data-role="notify-effective"></div>' +
+        '<div class="agent-tabs-settings__actions" data-role="notify-actions"></div>' +
+        "</div>");
+
+    const content = pane("content", L.settingsNavContent,
+        '<div class="agent-tabs-settings__group">' +
+        row("contentScanLimit", L.contentScanLimit,
+            '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit"' +
+            ' type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '"' +
+            ' max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1"' +
+            ' value="' + settings.contentScanLimit + '">') +
+        row("persistContentIndex", L.persistContentIndex,
+            '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex"' +
+            ' type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">") +
+        '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" +
+        row("contentIndexUsage", L.contentIndexUsage,
+            '<span class="agent-tabs-settings__usage" data-role="content-usage">' +
+            L.contentIndexUsageLoading + "</span>") +
+        "</div>" +
+        '<div class="agent-tabs-settings__actions">' +
+        '<button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + "</button>" +
+        "</div>");
+
+    const hotkeys = pane("hotkeys", L.settingsNavHotkeys,
+        '<div class="agent-tabs-settings__group">' +
+        row("hotkeys", L.hotkeys,
+            '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' +
+            (settings.hotkeys ? " checked" : "") + ">") +
+        '<div class="agent-tabs-settings__hint" data-role="hotkey-hint">' +
+        L.arrowHint + "<br>" + L.hotkeyScopeHint + "</div>" +
+        row("hotkeyScope", L.hotkeyScope,
+            '<select class="b3-select fn__flex-center" data-setting="hotkeyScope">' +
+            '<option value="visible"' + (settings.hotkeyScope === "visible" ? " selected" : "") + ">" +
+            L.hotkeyScopeVisible + "</option>" +
+            '<option value="panel"' + (settings.hotkeyScope === "panel" ? " selected" : "") + ">" +
+            L.hotkeyScopePanel + "</option></select>") +
+        "</div>" +
+        '<div class="agent-tabs-settings__group">' +
+        HOTKEY_DEFINITIONS.map((definition) => hotkeyRow(definition, settings, L)).join("") +
+        "</div>" +
+        '<div class="agent-tabs-settings__actions">' +
+        '<button class="b3-button b3-button--outline" data-action="reset-hotkeys">' + L.hotkeyReset + "</button>" +
+        '<button class="b3-button b3-button--outline" data-action="hotkey-help">' + L.hotkeyHelp + "</button>" +
+        "</div>");
+
+    const diagnostics = pane("diagnostics", L.settingsNavDiagnostics,
+        '<div class="agent-tabs-settings__group">' +
+        '<div class="agent-tabs-settings__actions">' +
+        '<button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + "</button>" +
+        '<button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + "</button>" +
+        "</div>" +
+        '<pre class="agent-tabs-settings__diag" data-role="diag"></pre>' +
+        "</div>");
+
+    return '<div class="b3-dialog__content agent-tabs-settings">' +
+        '<div class="agent-tabs-settings__layout">' +
+        '<nav class="agent-tabs-settings__nav" role="tablist" aria-label="' + L.settingsNavLabel + '">' +
+        navButton("general", L.settingsNavGeneral, true) +
+        navButton("notify", L.settingsNavNotify, false) +
+        navButton("content", L.settingsNavContent, false) +
+        navButton("hotkeys", L.settingsNavHotkeys, false) +
+        navButton("diagnostics", L.settingsNavDiagnostics, false) +
+        "</nav>" +
+        '<div class="agent-tabs-settings__panels">' +
+        general + notify + content + hotkeys + diagnostics +
+        "</div>" +
+        "</div></div>";
 }
 
 /**
