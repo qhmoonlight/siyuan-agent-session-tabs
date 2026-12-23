@@ -8,6 +8,11 @@
 export const API = "/api/ai/agent";
 export const STORAGE_NAME = "agent-tabs.json";
 
+import {
+    DEFAULT_HOTKEY_BINDINGS,
+    DEFAULT_HOTKEY_SCOPE,
+} from "./utils/hotkeys.js";
+
 /* ---------- 原生 DOM 选择器 ---------- */
 
 export const PANEL_SELECTOR = ".sy__agentChat";
@@ -78,6 +83,12 @@ export const COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
 export const DEFAULT_SETTINGS = {
     pollInterval: 15,
     hotkeys: true,
+    // 0.5.0：快捷键作用域与可配置键位。默认仍是「面板可见时全局生效」，
+    // 输入框、可编辑区域、打开的对话框与输入法组合期间始终忽略。
+    hotkeyScope: DEFAULT_HOTKEY_SCOPE,
+    ...DEFAULT_HOTKEY_BINDINGS,
+    // 0.5.0：首次挂载时的系统通知授权引导只出现一次。
+    notifyGuideSeen: false,
     maxTabWidth: 168,
     // 其他会话运行结束时的提醒方式：
     // system = 在后台时发系统通知（失败回退思源内提示，前台用思源内提示）；

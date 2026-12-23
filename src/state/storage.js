@@ -15,6 +15,11 @@ import {
     STORAGE_NAME,
     normalizeContentScanLimit,
 } from "../constants.js";
+import {
+    HOTKEY_DEFINITIONS,
+    normalizeHotkey,
+    normalizeHotkeyScope,
+} from "../utils/hotkeys.js";
 
 function sanitizeIds(list) {
     const result = [];
@@ -61,6 +66,23 @@ function sanitizeSettings(raw) {
     // 可能是 0、-1、3.5 或者超出范围。它们不会让插件崩，
     // 但会让正文搜索静默失效或者一次扫几千个会话，所以统一规整。
     settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
+    // 0.5.0：快捷键键位与作用域。旧版本没有这些字段时保留默认值；
+    // 非法值回退默认，同一作用域内的重复键位回退冲突项默认键位，保证可保存的配置始终有效。
+    settings.hotkeyScope = normalizeHotkeyScope(settings.hotkeyScope);
+    const usedBindings = new Set();
+    for (const definition of HOTKEY_DEFINITIONS) {
+        let value = normalizeHotkey(settings[definition.setting]) || definition.defaultBinding;
+        if (usedBindings.has(value)) {
+            value = definition.defaultBinding;
+        }
+        if (usedBindings.has(value)) {
+            value = "";
+        }
+        settings[definition.setting] = value;
+        if (value) {
+            usedBindings.add(value);
+        }
+    }
     return settings;
 }
 
@@ -77,6 +99,7 @@ export function parseState(raw) {
         activeTabId: "",
         initialized: false,
         unread: {},
+        compatNotices: {},
     };
     if (!raw || typeof raw !== "object") {
         return empty;
@@ -94,7 +117,17 @@ export function parseState(raw) {
         initialized: typeof raw.initialized === "boolean" ? raw.initialized
             : (Array.isArray(raw.openTabs) ? true : false),
         unread: {},
+        // 0.5.0：兼容性提示按思源版本去重（版本号 -> true）；旧数据没有该字段。
+        compatNotices: {},
     };
+    if (raw.compatNotices && typeof raw.compatNotices === "object" && !Array.isArray(raw.compatNotices)) {
+        for (const version of Object.keys(raw.compatNotices)) {
+            const key = String(version).trim();
+            if (key) {
+                state.compatNotices[key] = !!raw.compatNotices[version];
+            }
+        }
+    }
     if (!isV1 && raw.unread && typeof raw.unread === "object") {
         for (const id of Object.keys(raw.unread)) {
             const key = String(id).trim();
@@ -129,6 +162,7 @@ export function createStorage(plugin) {
                 activeTabId: snapshot.activeTabId || "",
                 initialized: !!snapshot.initialized,
                 unread: snapshot.unread || {},
+                compatNotices: snapshot.compatNotices || {},
             };
             return plugin.saveData(STORAGE_NAME, payload);
         },

@@ -18,8 +18,18 @@ import {
 import {clamp} from "../utils/dom.js";
 import {
     requestSystemNotifyPermission,
+    showSystemNotification,
     systemNotifyPermission,
 } from "../utils/notify.js";
+import {
+    DEFAULT_HOTKEY_SCOPE,
+    HOTKEY_DEFINITIONS,
+    checkHotkeyConflict,
+    hotkeyFromEvent,
+    normalizeHotkey,
+    normalizeHotkeyScope,
+} from "../utils/hotkeys.js";
+import {FALLBACK_LABELS} from "../utils/labels.js";
 
 /** 当前打开的设置对话框；重复点击齿轮或菜单只复用它。 */
 let activeDialog = null;
@@ -31,7 +41,7 @@ export function openSettingsDialog(plugin) {
         activeDialog.element.dataset?.dialogClosing !== "true") {
         return activeDialog;
     }
-    const L = plugin.L;
+    const L = Object.assign({}, FALLBACK_LABELS, plugin.L || {});
     const settings = plugin.settings;
     // 原生齿轮是普通 <span>，点击不会成为 activeElement；先记下它，
     // 等思源销毁对话框时把焦点还回去。
@@ -68,6 +78,10 @@ export function openSettingsDialog(plugin) {
                 notifyOption("off", L.completionNotifyOff, settings.completionNotify) +
                 "</select>") +
             '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' +
+            row("notifyStatus", L.notifyStatus,
+                '<span class="agent-tabs-settings__usage" data-role="notify-status"></span>') +
+            '<div class="agent-tabs-settings__hint" data-role="notify-effective"></div>' +
+            '<div class="agent-tabs-settings__actions" data-role="notify-actions"></div>' +
             row("contentScanLimit", L.contentScanLimit,
                 '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit"' +
                 ' type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '"' +
@@ -80,6 +94,21 @@ export function openSettingsDialog(plugin) {
             row("contentIndexUsage", L.contentIndexUsage,
                 '<span class="agent-tabs-settings__usage" data-role="content-usage">' +
                 L.contentIndexUsageLoading + "</span>") +
+            '<div class="agent-tabs-settings__section">' +
+            '<div class="agent-tabs-settings__section-title">' + L.hotkeySettings + "</div>" +
+            '<div class="agent-tabs-settings__hint" data-role="hotkey-hint">' +
+            L.arrowHint + "<br>" + L.hotkeyScopeHint + "</div>" +
+            row("hotkeyScope", L.hotkeyScope,
+                '<select class="b3-select fn__flex-center" data-setting="hotkeyScope">' +
+                '<option value="visible"' + (settings.hotkeyScope === "visible" ? " selected" : "") + ">" +
+                L.hotkeyScopeVisible + "</option>" +
+                '<option value="panel"' + (settings.hotkeyScope === "panel" ? " selected" : "") + ">" +
+                L.hotkeyScopePanel + "</option></select>") +
+            HOTKEY_DEFINITIONS.map((definition) => hotkeyRow(definition, settings, L)).join("") +
+            '<div class="agent-tabs-settings__actions">' +
+            '<button class="b3-button b3-button--outline" data-action="reset-hotkeys">' + L.hotkeyReset + "</button>" +
+            '<button class="b3-button b3-button--outline" data-action="hotkey-help">' + L.hotkeyHelp + "</button>" +
+            "</div></div>" +
             '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + "</div>" +
             '<div class="agent-tabs-settings__actions">' +
             '<button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + "</button>" +
@@ -95,6 +124,9 @@ export function openSettingsDialog(plugin) {
             if (wasActive) {
                 activeDialog = null;
             }
+            if (typeof stopRecording === "function") {
+                stopRecording();
+            }
             if (wasActive && gear && gear.isConnected && gear.getClientRects().length > 0 &&
                 (typeof plugin.isAlive !== "function" || plugin.isAlive())) {
                 gear.focus({preventScroll: true});
@@ -107,25 +139,148 @@ export function openSettingsDialog(plugin) {
     const diagBox = root.querySelector('[data-role="diag"]');
     const usageBox = root.querySelector('[data-role="content-usage"]');
     const notifyHint = root.querySelector('[data-role="notify-hint"]');
+    const notifyStatus = root.querySelector('[data-role="notify-status"]');
+    const notifyEffective = root.querySelector('[data-role="notify-effective"]');
+    const notifyActions = root.querySelector('[data-role="notify-actions"]');
+    const hotkeyScopeSelect = root.querySelector('[data-setting="hotkeyScope"]');
 
     /** 最近一次读到的磁盘占用；null 表示读取失败或当前环境不提供。 */
     let usage = null;
+    let recordingSetting = "";
+    let recordingButton = null;
 
-    const renderNotifyHint = () => {
-        if (!notifyHint) {
-            return;
+    const stopRecording = () => {
+        if (recordingButton) {
+            recordingButton.textContent = L.hotkeyModify;
+            recordingButton.disabled = false;
         }
-        let text = "";
-        if (settings.completionNotify === "system") {
-            const permission = systemNotifyPermission();
-            if (permission === "denied") {
-                text = L.completionNotifyDenied;
-            } else if (permission === "unsupported") {
-                text = L.completionNotifyUnsupported;
+        recordingSetting = "";
+        recordingButton = null;
+    };
+
+    const findConflictName = (setting, binding) => {
+        for (const definition of HOTKEY_DEFINITIONS) {
+            if (definition.setting === setting) {
+                continue;
+            }
+            const raw = settings[definition.setting];
+            if (raw === "") {
+                continue;
+            }
+            const other = normalizeHotkey(raw) || definition.defaultBinding;
+            if (other === binding) {
+                return hotkeyLabel(definition, L);
             }
         }
-        notifyHint.textContent = text;
+        return "";
     };
+
+    /**
+     * 通知状态（M1）：权限四态、当前实际出口与可用操作。
+     * 只有点击授权按钮才请求权限，切换提醒方式不会隐式弹权限请求。
+     */
+    const renderNotifyState = () => {
+        const permission = systemNotifyPermission();
+        const mode = COMPLETION_NOTIFY_MODES.includes(settings.completionNotify)
+            ? settings.completionNotify
+            : DEFAULT_SETTINGS.completionNotify;
+        if (notifyHint) {
+            let text = "";
+            if (mode === "system") {
+                if (permission === "denied") {
+                    text = L.completionNotifyDenied;
+                } else if (permission === "unsupported") {
+                    text = L.completionNotifyUnsupported;
+                } else if (permission === "default") {
+                    text = L.notifyGuideOnce;
+                }
+            }
+            notifyHint.textContent = text;
+        }
+        if (notifyStatus) {
+            notifyStatus.textContent = permission === "granted"
+                ? L.notifyStatusGranted
+                : (permission === "denied"
+                    ? L.notifyStatusDenied
+                    : (permission === "unsupported" ? L.notifyStatusUnsupported : L.notifyStatusDefault));
+        }
+        if (notifyEffective) {
+            let effective;
+            if (mode === "off") {
+                effective = L.notifyEffectiveOff;
+            } else if (mode === "toast") {
+                effective = L.notifyEffectiveToast;
+            } else if (permission === "granted") {
+                effective = L.notifyEffectiveSystem;
+            } else {
+                effective = L.notifyEffectiveFallback;
+            }
+            notifyEffective.textContent = effective;
+        }
+        if (notifyActions) {
+            let buttons = "";
+            if (mode === "system" && permission === "default") {
+                buttons += '<button class="b3-button b3-button--outline" data-action="grant-notify">' +
+                    L.notifyGrant + "</button>";
+            }
+            if (permission === "granted") {
+                buttons += '<button class="b3-button b3-button--outline" data-action="test-notify">' +
+                    L.notifyTest + "</button>";
+            }
+            if (mode === "system" && (permission === "denied" || permission === "unsupported")) {
+                buttons += '<button class="b3-button b3-button--outline" data-action="notify-toast">' +
+                    L.notifySwitchToast + "</button>" +
+                    '<button class="b3-button b3-button--outline" data-action="notify-off">' +
+                    L.notifySwitchOff + "</button>";
+            }
+            notifyActions.innerHTML = buttons;
+        }
+    };
+
+    const onRecordKeydown = (event) => {
+        if (!recordingSetting) {
+            return;
+        }
+        if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.repeat) {
+            return;
+        }
+        if (event.key === "Escape") {
+            stopRecording();
+            return;
+        }
+        const binding = hotkeyFromEvent(event);
+        if (!binding) {
+            showMessage(L.hotkeyInvalid, 3000, "error");
+            stopRecording();
+            return;
+        }
+        const setting = recordingSetting;
+        if (checkHotkeyConflict(settings, setting, binding)) {
+            const name = findConflictName(setting, binding) || L.hotkeySettings;
+            showMessage(L.hotkeyDuplicate.replace("${name}", name), 3000, "error");
+            stopRecording();
+            return;
+        }
+        settings[setting] = binding;
+        plugin.queueSave(true);
+        if (typeof plugin.applyHotkeys === "function") {
+            plugin.applyHotkeys();
+        }
+        const valueEl = root.querySelector('[data-hotkey-value="' + setting + '"]');
+        if (valueEl) {
+            valueEl.textContent = binding;
+        }
+        showMessage(L.hotkeySaved, 2000);
+        stopRecording();
+    };
+    root.addEventListener("keydown", onRecordKeydown, true);
 
     /**
      * 读取并展示正文索引的条数与占用空间。
@@ -163,6 +318,73 @@ export function openSettingsDialog(plugin) {
             return;
         }
         const action = target.getAttribute("data-action");
+        if (action === "grant-notify") {
+            // 权限请求只在用户点击授权按钮时发生。
+            await requestSystemNotifyPermission();
+            renderNotifyState();
+            return;
+        }
+        if (action === "test-notify") {
+            const shown = showSystemNotification({title: L.notifyTestTitle, body: L.notifyTestBody});
+            if (shown) {
+                showMessage(L.notifyTestSuccess, 2500);
+            } else {
+                showMessage(L.notifyTestFailed, 4000, "error");
+            }
+            return;
+        }
+        if (action === "notify-toast" || action === "notify-off") {
+            settings.completionNotify = action === "notify-toast" ? "toast" : "off";
+            settings.completionToast = settings.completionNotify !== "off";
+            const select = root.querySelector('[data-setting="completionNotify"]');
+            if (select) {
+                select.value = settings.completionNotify;
+            }
+            plugin.queueSave(true);
+            renderNotifyState();
+            return;
+        }
+        if (action === "record-hotkey") {
+            const setting = target.getAttribute("data-hotkey-setting");
+            const definition = HOTKEY_DEFINITIONS.find((item) => item.setting === setting);
+            if (!definition) {
+                return;
+            }
+            stopRecording();
+            recordingSetting = setting;
+            recordingButton = target;
+            target.textContent = L.hotkeyRecording;
+            if (typeof target.focus === "function") {
+                target.focus();
+            }
+            return;
+        }
+        if (action === "reset-hotkeys") {
+            stopRecording();
+            for (const definition of HOTKEY_DEFINITIONS) {
+                settings[definition.setting] = definition.defaultBinding;
+                const valueEl = root.querySelector('[data-hotkey-value="' + definition.setting + '"]');
+                if (valueEl) {
+                    valueEl.textContent = definition.defaultBinding;
+                }
+            }
+            settings.hotkeyScope = DEFAULT_HOTKEY_SCOPE;
+            if (hotkeyScopeSelect) {
+                hotkeyScopeSelect.value = settings.hotkeyScope;
+            }
+            if (typeof plugin.applyHotkeys === "function") {
+                plugin.applyHotkeys();
+            }
+            plugin.queueSave(true);
+            showMessage(L.hotkeyResetDone, 2000);
+            return;
+        }
+        if (action === "hotkey-help") {
+            if (typeof plugin.openHotkeyHelp === "function") {
+                plugin.openHotkeyHelp();
+            }
+            return;
+        }
         if (action === "diagnose") {
             const diagnostics = plugin.collectDiagnostics();
             diagBox.textContent = diagnostics.text;
@@ -276,16 +498,17 @@ export function openSettingsDialog(plugin) {
                 : DEFAULT_SETTINGS.completionNotify;
             settings.completionToast = settings.completionNotify !== "off";
             target.value = settings.completionNotify;
-            if (settings.completionNotify === "system" && systemNotifyPermission() === "default") {
-                // 切到系统通知是用户手势，正好在这里申请权限；拒绝后仍回退思源内提示。
-                await requestSystemNotifyPermission();
-            }
-            renderNotifyHint();
+            // M1：切换提醒方式只保存状态，不隐式请求权限；授权由常驻按钮触发。
+            renderNotifyState();
             plugin.queueSave(true);
             return;
         }
         if (key === "hotkeys") {
             settings.hotkeys = !!target.checked;
+            plugin.applyHotkeys();
+        } else if (key === "hotkeyScope") {
+            settings.hotkeyScope = normalizeHotkeyScope(target.value);
+            target.value = settings.hotkeyScope;
             plugin.applyHotkeys();
         } else if (key === "contentScanLimit") {
             // 这一项和上面几个不一样：填错了不是「不改」，而是明确回退到默认值。
@@ -313,7 +536,7 @@ export function openSettingsDialog(plugin) {
         plugin.queueSave(true);
     });
 
-    renderNotifyHint();
+    renderNotifyState();
     void renderUsage();
 
     return dialog;
@@ -370,6 +593,26 @@ function confirmClear(L) {
 
 function notifyOption(value, label, current) {
     return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
+
+function hotkeyLabel(definition, L) {
+    return definition.labelKey === "hotkeyJump"
+        ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex))
+        : L[definition.labelKey];
+}
+
+function hotkeyRow(definition, settings, L) {
+    const raw = settings[definition.setting];
+    const binding = raw === ""
+        ? L.hotkeyNoBinding
+        : (normalizeHotkey(raw) || definition.defaultBinding);
+    return '<div class="agent-tabs-settings__row" data-row="' + definition.setting + '">' +
+        '<span class="agent-tabs-settings__label">' + hotkeyLabel(definition, L) + "</span>" +
+        '<span class="agent-tabs-settings__hotkey-control">' +
+        '<code class="agent-tabs-settings__hotkey" data-hotkey-value="' + definition.setting + '">' +
+        binding + "</code>" +
+        '<button class="b3-button b3-button--text" data-action="record-hotkey" data-hotkey-setting="' +
+        definition.setting + '">' + L.hotkeyModify + "</button></span></div>";
 }
 
 /** 把 ${name} 占位符替换成对应文本；没给值的占位符原样保留。 */

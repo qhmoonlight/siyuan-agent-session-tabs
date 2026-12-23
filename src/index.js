@@ -17,12 +17,15 @@ import {
     CONTENT_DISK_CHARS,
     CONTENT_DISK_ENTRIES,
     DEFAULT_SETTINGS,
+    HEADER_SELECTOR,
+    NEW_BTN_SELECTOR,
     MAX_RETRY,
     MENU_BTN_SELECTOR,
     OBSERVE_THROTTLE,
     PANEL_SELECTOR,
     POPUP_SELECTOR,
     STORAGE_NAME,
+    TITLE_SELECTOR,
 } from "./constants.js";
 import {createRequester} from "./api/request.js";
 import {createSessionRepository} from "./api/session-repository.js";
@@ -41,13 +44,20 @@ import {refreshFeedbackOf} from "./ui/refresh-feedback.js";
 import {openSettingsDialog} from "./ui/settings.js";
 import {FALLBACK_LABELS} from "./utils/labels.js";
 import {escapeHtml, sleep} from "./utils/dom.js";
-import {showSystemNotification} from "./utils/notify.js";
+import {showSystemNotification, systemNotifyPermission} from "./utils/notify.js";
+import {
+    HOTKEY_DEFINITIONS,
+    matchHotkey,
+    normalizeHotkey,
+} from "./utils/hotkeys.js";
 
 /* 构建时由 esbuild 用 plugin.json 的版本号替换，源码里不再手写版本。 */
 const PLUGIN_VERSION = typeof __PLUGIN_VERSION__ !== "undefined" ? __PLUGIN_VERSION__ : "0.0.0-dev";
 
 const SAVE_DEBOUNCE = 400;
 const ENSURE_DELAY = 200;
+const PANEL_WAIT_MS = 8000;
+const RECENT_CLOSED_LIMIT = 10;
 
 export default class AgentSessionTabs extends Plugin {
 
@@ -60,15 +70,28 @@ export default class AgentSessionTabs extends Plugin {
         this.ensureRetry = 0;
         this.lastObserveAt = 0;
         this.hotkeyHandler = null;
+        this.compositionStartHandler = null;
+        this.compositionEndHandler = null;
+        this.imeComposing = false;
         this.saveChain = Promise.resolve();
         this.pinLocks = new Map();
         this.pickerOpen = false;
         this.findBar = null;
         this.managerPromise = null;
         this.lastManagerResult = null;
+        // 0.5.0：仅内存中的最近关闭页签撤销栈（不跨重启保留）。
+        this.recentClosed = [];
+        this.panelWaitTimer = 0;
+        this.lastNotifyFallback = null;
 
         this.settings = Object.assign({}, DEFAULT_SETTINGS);
-        this.state = {pins: [], openTabs: [], activeTabId: "", initialized: false};
+        this.state = {
+            pins: [],
+            openTabs: [],
+            activeTabId: "",
+            initialized: false,
+            compatNotices: {},
+        };
 
         this.store = new SessionStore();
         this.requester = createRequester(fetchPost);
@@ -150,10 +173,15 @@ export default class AgentSessionTabs extends Plugin {
         this.startObserver();
         this.ensureTabBar();
         this.bindHotkeys();
+        this.startPanelWait();
     }
 
     onunload() {
         this.destroyed = true;
+        if (this.panelWaitTimer) {
+            window.clearTimeout(this.panelWaitTimer);
+            this.panelWaitTimer = 0;
+        }
         if (this.ensureTimer) {
             window.clearTimeout(this.ensureTimer);
             this.ensureTimer = 0;
@@ -256,6 +284,9 @@ export default class AgentSessionTabs extends Plugin {
             this.state.openTabs = data.openTabs;
             this.state.activeTabId = data.activeTabId;
             this.state.initialized = data.initialized;
+            this.state.compatNotices = data.compatNotices && typeof data.compatNotices === "object"
+                ? data.compatNotices
+                : {};
             this.store.restoreUnread(data.unread);
         } catch (error) {
             this.store.saveError = "读取设置失败：" + String(error && error.message ? error.message : error);
@@ -271,6 +302,7 @@ export default class AgentSessionTabs extends Plugin {
             activeTabId: this.state.activeTabId,
             initialized: this.state.initialized,
             unread: this.store.unreadSnapshot(),
+            compatNotices: this.state.compatNotices || {},
         };
     }
 
@@ -493,11 +525,16 @@ export default class AgentSessionTabs extends Plugin {
             this.tabBar.destroy();
             this.tabBar = null;
         }
+        if (this.panelWaitTimer) {
+            window.clearTimeout(this.panelWaitTimer);
+            this.panelWaitTimer = 0;
+        }
         const bar = new TabBar(this.tabContext(panel));
         try {
             if (bar.mount()) {
                 this.tabBar = bar;
                 this.ensureRetry = 0;
+                this.maybeNotifyGuide();
             } else {
                 bar.destroy();
                 this.retryEnsure();
@@ -513,6 +550,7 @@ export default class AgentSessionTabs extends Plugin {
         this.ensureRetry += 1;
         if (this.ensureRetry > MAX_RETRY) {
             console.warn("[agent-tabs] tab bar mount retries exceeded:", this.ensureRetry);
+            this.showCompatibilityNotice("mount-failed");
             return;
         }
         window.setTimeout(() => {
@@ -520,6 +558,64 @@ export default class AgentSessionTabs extends Plugin {
                 this.ensureTabBar();
             }
         }, Math.min(400 * this.ensureRetry, 3000));
+    }
+
+    /** 面板迟迟不出现时，等待超时后给出一次按思源版本去重的提示（M4）。 */
+    startPanelWait() {
+        if (this.panelWaitTimer || this.destroyed) {
+            return;
+        }
+        this.panelWaitTimer = window.setTimeout(() => {
+            this.panelWaitTimer = 0;
+            if (this.destroyed || this.tabBar || this.panelElement()) {
+                return;
+            }
+            this.showCompatibilityNotice("panel-missing");
+        }, PANEL_WAIT_MS);
+    }
+
+    /**
+     * 兼容性失配提示：每个思源版本只出现一次，非阻断，指向设置页的
+     * 「检查兼容性」与诊断复制入口。
+     */
+    showCompatibilityNotice(reason) {
+        if (this.destroyed) {
+            return false;
+        }
+        const version = this.kernelVersion() || "unknown";
+        this.state.compatNotices = this.state.compatNotices || {};
+        if (this.state.compatNotices[version]) {
+            return false;
+        }
+        this.state.compatNotices[version] = true;
+        this.queueSave(true);
+        const text = reason === "panel-missing"
+            ? this.L.compatNoticePanelMissing
+            : this.L.compatNoticeMount;
+        showMessage(text, 9000, "error");
+        console.warn("[agent-tabs] compatibility notice:", reason, "SiYuan version:", version);
+        return true;
+    }
+
+    /** 首次挂载且窗口可见时，对尚未授权的默认系统通知方式给一次非模态引导（M1）。 */
+    maybeNotifyGuide() {
+        if (!this.isAlive() || this.settings.notifyGuideSeen ||
+            this.settings.completionNotify !== "system") {
+            return false;
+        }
+        if (systemNotifyPermission() !== "default") {
+            return false;
+        }
+        const panel = this.panelElement();
+        const visible = typeof document === "undefined" ||
+            !document.visibilityState || document.visibilityState === "visible";
+        if (!panel || panel.clientWidth === 0 || !visible) {
+            return false;
+        }
+        this.settings.notifyGuideSeen = true;
+        showMessage(this.L.notifyGuideOnce, 8000);
+        this.queueSave(true);
+        return true;
     }
 
     tabContext(panel) {
@@ -610,6 +706,16 @@ export default class AgentSessionTabs extends Plugin {
                 if (shown) {
                     continue;
                 }
+                const permission = systemNotifyPermission();
+                const reason = permission === "unsupported"
+                    ? "unsupported"
+                    : (permission === "denied"
+                        ? "denied"
+                        : (permission === "default" ? "default" : "sendFailed"));
+                this.lastNotifyFallback = {reason, at: Date.now()};
+                if (typeof this.warn === "function") {
+                    this.warn("notify-fallback", "system notification fallback:", reason);
+                }
             }
             showMessage(text, 4000);
         }
@@ -651,16 +757,40 @@ export default class AgentSessionTabs extends Plugin {
 
     /* ---------- 菜单 ---------- */
 
+    /** 当前显示的会话（只有在会话列表中且非空时才算）。 */
+    currentSessionId() {
+        const id = this.store.activeId;
+        return id && this.store.has(id) ? id : "";
+    }
+
+    /** 某动作当前生效的键位文本；总开关关闭返回空串。 */
+    shortcutFor(setting) {
+        if (!this.settings.hotkeys) {
+            return "";
+        }
+        const raw = this.settings[setting];
+        if (raw === "") {
+            return "";
+        }
+        const normalized = normalizeHotkey(raw);
+        if (normalized) {
+            return normalized;
+        }
+        const definition = HOTKEY_DEFINITIONS.find((item) => item.setting === setting);
+        return definition ? definition.defaultBinding : "";
+    }
+
+    withShortcut(label, setting) {
+        const binding = this.shortcutFor(setting);
+        return binding ? label + " (" + binding + ")" : label;
+    }
+
     openCompactMenu(anchor) {
         const L = this.L;
         if (!this.tabBar) {
             return;
         }
         const tabs = this.tabBar.computeTabs();
-        if (tabs.length === 0) {
-            showMessage(L.noOpenTabs, 3000);
-            return;
-        }
         const menu = new Menu("agent-tabs-compact");
         for (const session of tabs) {
             const title = session.title || L.untitled;
@@ -674,9 +804,16 @@ export default class AgentSessionTabs extends Plugin {
             });
         }
         menu.addSeparator();
+        if (this.currentSessionId() && !this.isOpen(this.currentSessionId())) {
+            menu.addItem({
+                icon: "iconAdd",
+                label: L.joinCurrentMenu,
+                click: () => this.joinCurrentTab(),
+            });
+        }
         menu.addItem({
             icon: "iconAdd",
-            label: L.newSession,
+            label: this.withShortcut(L.newSession, "hotkeyNewSession"),
             click: () => this.createSession(),
         });
         menu.addItem({
@@ -688,6 +825,19 @@ export default class AgentSessionTabs extends Plugin {
             icon: "iconFolderClock",
             label: L.openInManager,
             click: () => this.openManager(this.store.activeId),
+        });
+        menu.addItem({
+            icon: "iconUndo",
+            label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+            disabled: !this.canUndoClose(),
+            click: () => {
+                this.undoClose();
+            },
+        });
+        menu.addItem({
+            icon: "iconInfo",
+            label: L.hotkeyHelp,
+            click: () => this.openHotkeyHelp(),
         });
         menu.addItem({
             icon: "iconSettings",
@@ -726,6 +876,27 @@ export default class AgentSessionTabs extends Plugin {
             });
         }
         menu.addSeparator();
+        const currentId = this.currentSessionId();
+        menu.addItem({
+            icon: "iconAdd",
+            label: L.joinCurrentMenu,
+            disabled: !currentId || this.isOpen(currentId),
+            click: () => this.joinCurrentTab(),
+        });
+        menu.addItem({
+            icon: "iconUndo",
+            label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+            disabled: !this.canUndoClose(),
+            click: () => {
+                this.undoClose();
+            },
+        });
+        menu.addItem({
+            icon: "iconInfo",
+            label: L.hotkeyHelp,
+            click: () => this.openHotkeyHelp(),
+        });
+        menu.addSeparator();
         menu.addItem({
             icon: "iconFolderClock",
             label: L.openInManager,
@@ -737,6 +908,39 @@ export default class AgentSessionTabs extends Plugin {
             click: () => this.openSettings(),
         });
         openMenuAt(menu, anchor);
+    }
+
+    /** 快捷键帮助浮层（O2）：列出当前键位、关闭状态与忽略规则。 */
+    openHotkeyHelp() {
+        const L = this.L;
+        const rows = HOTKEY_DEFINITIONS.map((definition) => {
+            const label = definition.labelKey === "hotkeyJump"
+                ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex))
+                : L[definition.labelKey];
+            const binding = this.settings.hotkeys
+                ? (this.shortcutFor(definition.setting) || L.hotkeyNoBinding)
+                : L.hotkeyOff;
+            return '<tr><td>' + escapeHtml(label) + '</td><td><code>' +
+                escapeHtml(binding) + '</code></td></tr>';
+        }).join("");
+        const disabled = this.settings.hotkeys
+            ? ""
+            : '<p class="agent-tabs__help-warn">' + escapeHtml(L.hotkeyHelpDisabled) + "</p>";
+        const html = '<div class="agent-tabs__help">' + disabled +
+            '<table class="agent-tabs__help-table"><tbody>' + rows + "</tbody></table>" +
+            '<p class="agent-tabs__help-note">' + escapeHtml(L.hotkeyHelpRules) + "</p>" +
+            '<p class="agent-tabs__help-note">' + escapeHtml(L.hotkeyHelpRelation) + "</p>" +
+            '<div class="agent-tabs__settings-actions"><button class="b3-button b3-button--cancel" data-action="hotkey-help-close">' +
+            escapeHtml(L.hotkeyHelpClose) + "</button></div></div>";
+        const dialog = new Dialog({
+            title: L.hotkeyHelpTitle,
+            width: "560px",
+            content: html,
+        });
+        const close = dialog.element.querySelector('[data-action="hotkey-help-close"]');
+        if (close) {
+            close.addEventListener("click", () => dialog.destroy());
+        }
     }
 
     openTabMenu(id, event) {
@@ -753,7 +957,7 @@ export default class AgentSessionTabs extends Plugin {
         const menu = new Menu("agent-tabs-item");
         menu.addItem({
             icon: pinned ? "iconUnpin" : "iconPin",
-            label: pinned ? L.unpin : L.pin,
+            label: this.withShortcut(pinned ? L.unpin : L.pin, "hotkeyPinCurrent"),
             click: () => void this.togglePin(id),
         });
         if (unread) {
@@ -801,10 +1005,18 @@ export default class AgentSessionTabs extends Plugin {
         });
         menu.addItem({
             icon: "iconClose",
-            label: L.close,
+            label: this.withShortcut(L.close, "hotkeyCloseCurrent"),
             click: () => this.closeTabById(id),
         });
         menu.addSeparator();
+        menu.addItem({
+            icon: "iconUndo",
+            label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+            disabled: !this.canUndoClose(),
+            click: () => {
+                this.undoClose();
+            },
+        });
         menu.addItem({
             icon: "iconFolderClock",
             label: L.openInManager,
@@ -821,11 +1033,9 @@ export default class AgentSessionTabs extends Plugin {
     /* ---------- 固定 ---------- */
 
     /**
-     * 固定切换是「原生置顶 + 插件固定」两个开关，必须原子。
-     *
-     * 0.2.x 先删本地固定再发请求，请求失败时本地已经丢了，页签高亮和实际状态就错开了。
-     * 现在的顺序是：先让原生成功，再动本地；失败就整体回滚并刷新核实。
-     * 同一会话的固定操作串行化，避免快速双击把两次操作叠成反向结果。
+     * 固定切换统一使用思源原生置顶状态为唯一事实来源（M5 实机复现裁决）。
+     * 固定与取消固定都调用原生 setPinned 并串行化；失败时本地不动并刷新核实。
+     * 0.5.0 之前的插件本地 pins 仅作为降级兼容镜像同步，不再独立决定页签的固定状态。
      */
     async togglePin(id) {
         if (!id) {
@@ -847,24 +1057,21 @@ export default class AgentSessionTabs extends Plugin {
     async runTogglePin(id) {
         const session = this.store.get(id);
         const nativePinned = !!(session && session.pinnedAt > 0);
-        const localPinned = this.isPinned(id);
-
-        if (localPinned || nativePinned) {
-            if (nativePinned) {
-                const response = await this.requester(API + "/setPinned", {id, pinned: false});
-                if (!response || !response.ok) {
-                    showMessage(this.L.pinFailed, 4000, "error");
-                    // 本地不动，立刻刷新核实原生到底改没改。
-                    void this.refreshNow();
-                    return false;
-                }
-                if (session) {
-                    session.pinnedAt = 0;
-                }
-            }
-            this.removePin(id);
-        } else {
+        const target = !nativePinned;
+        const response = await this.requester(API + "/setPinned", {id, pinned: target});
+        if (!response || !response.ok) {
+            showMessage(this.L.pinFailed, 4000, "error");
+            // 本地不动，立刻刷新核实原生到底改没改。
+            void this.refreshNow();
+            return false;
+        }
+        if (session) {
+            session.pinnedAt = target ? Date.now() : 0;
+        }
+        if (target) {
             this.addPin(id);
+        } else {
+            this.removePin(id);
         }
         this.queueSave(true);
         if (this.tabBar) {
@@ -876,8 +1083,103 @@ export default class AgentSessionTabs extends Plugin {
 
     /* ---------- 关闭 ---------- */
 
+    /* ---------- 关闭与撤销 ---------- */
+
+    /** 记录一次关闭操作的页签快照（含关闭前在 openTabs 中的原始下标）。 */
+    recordClosedBatch(ids) {
+        if (!Array.isArray(ids) || ids.length === 0) {
+            return;
+        }
+        const wanted = new Set(ids);
+        const items = [];
+        this.state.openTabs.forEach((id, index) => {
+            if (wanted.has(id)) {
+                items.push({id, index});
+            }
+        });
+        if (items.length === 0) {
+            return;
+        }
+        if (!Array.isArray(this.recentClosed)) {
+            this.recentClosed = [];
+        }
+        this.recentClosed.push({items, at: Date.now()});
+        while (this.recentClosed.length > RECENT_CLOSED_LIMIT) {
+            this.recentClosed.shift();
+        }
+    }
+
+    canUndoClose() {
+        return Array.isArray(this.recentClosed) && this.recentClosed.length > 0;
+    }
+
+    /**
+     * 撤销最近一次关闭：只恢复页签（按关闭前的相对位置），不切换会话、
+     * 不重新请求会话，也不新增重复页签。关闭左右/其他/全部是一整个撤销单元。
+     */
+    undoClose() {
+        if (!this.canUndoClose()) {
+            return false;
+        }
+        const batch = this.recentClosed.pop();
+        const items = (batch && Array.isArray(batch.items) ? batch.items : [])
+            .slice()
+            .sort((a, b) => a.index - b.index);
+        let restored = 0;
+        for (const item of items) {
+            if (!item || typeof item.id !== "string" || this.isOpen(item.id)) {
+                continue;
+            }
+            if (!this.store.has(item.id)) {
+                continue;
+            }
+            const index = Math.min(Math.max(Number(item.index) || 0, 0), this.state.openTabs.length);
+            this.state.openTabs.splice(index, 0, item.id);
+            restored += 1;
+        }
+        if (restored > 0) {
+            this.queueSave(true);
+            if (this.tabBar) {
+                this.tabBar.render(true);
+            }
+            showMessage(this.L.reopenedCount.replace("${count}", String(restored)), 2000);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 把当前显示的会话重新加入标签栏（M3）：不改变当前会话，
+     * 若它已在标签栏则只校正激活页签，不产生重复页签。
+     */
+    joinCurrentTab() {
+        const id = this.store.activeId;
+        if (!id || !this.store.has(id)) {
+            return false;
+        }
+        const added = !this.isOpen(id);
+        if (added) {
+            this.openTab(id);
+        } else {
+            this.setActiveTab(id);
+        }
+        this.queueSave(true);
+        if (this.tabBar) {
+            this.tabBar.render(true);
+        }
+        if (added) {
+            showMessage(this.L.joinedCurrent, 2000);
+        }
+        return added;
+    }
+
     closeTabById(id) {
+        if (!id || !this.isOpen(id)) {
+            return;
+        }
+        this.recordClosedBatch([id]);
         if (this.closeTab(id)) {
+            this.store.markRead(id);
             this.queueSave(true);
             if (this.tabBar) {
                 this.tabBar.render(false);
@@ -886,7 +1188,7 @@ export default class AgentSessionTabs extends Plugin {
     }
 
     /**
-     * 批量关闭：合并成一次状态提交、一次保存、一次渲染。
+     * 批量关闭：合并成一次状态提交、一次保存、一次渲染，并作为一个撤销单元记录。
      */
     closeSiblings(id, mode) {
         if (!this.tabBar) {
@@ -908,6 +1210,7 @@ export default class AgentSessionTabs extends Plugin {
         if (targets.length === 0) {
             return;
         }
+        this.recordClosedBatch(targets.map((session) => session.id));
         for (const session of targets) {
             this.closeTab(session.id);
         }
@@ -1207,38 +1510,110 @@ export default class AgentSessionTabs extends Plugin {
         if (!this.settings.hotkeys || this.hotkeyHandler) {
             return;
         }
+        if (!this.compositionStartHandler) {
+            this.compositionStartHandler = () => {
+                this.imeComposing = true;
+            };
+            this.compositionEndHandler = () => {
+                this.imeComposing = false;
+            };
+            window.addEventListener("compositionstart", this.compositionStartHandler, true);
+            window.addEventListener("compositionend", this.compositionEndHandler, true);
+        }
         this.hotkeyHandler = (event) => {
-            if (!event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey) {
+            if (!this.settings.hotkeys || this.destroyed) {
                 return;
+            }
+            if (this.imeComposing || event.isComposing || event.keyCode === 229 ||
+                event.key === "Process") {
+                return;
+            }
+            if (this.isEditableTarget(event.target) || this.isInsideDialog(event.target)) {
+                return;
+            }
+            if (typeof document !== "undefined") {
+                if (document.visibilityState && document.visibilityState !== "visible") {
+                    return;
+                }
+                if (document.hidden) {
+                    return;
+                }
             }
             const panel = this.panelElement();
             if (!panel || panel.clientWidth === 0 || !this.tabBar) {
                 return;
             }
-            const key = event.key;
-            const code = event.code;
-            if (key === "ArrowLeft") {
+            if (this.settings.hotkeyScope === "panel") {
+                const active = typeof document !== "undefined" ? document.activeElement : null;
+                const targetInPanel = !!(event.target && typeof panel.contains === "function" &&
+                    panel.contains(event.target));
+                const activeInPanel = !!(active && typeof panel.contains === "function" &&
+                    panel.contains(active));
+                if (!targetInPanel && !activeInPanel) {
+                    return;
+                }
+            }
+            if (!event.ctrlKey && !event.altKey && !event.metaKey && event.key === "?") {
+                // O2 的「？」入口：不占用可配置键位，帮助浮层可以直接用键盘打开。
                 event.preventDefault();
-                this.step(-1);
+                this.openHotkeyHelp();
                 return;
             }
-            if (key === "ArrowRight") {
-                event.preventDefault();
-                this.step(1);
-                return;
-            }
-            if (key === "t" || key === "T" || code === "KeyT") {
-                event.preventDefault();
-                this.createSession();
-                return;
-            }
-            const digitMatch = /^[1-9]$/.test(key) ? key : (/^Digit([1-9])$/.test(code) ? code.slice(5) : "");
-            if (digitMatch) {
-                event.preventDefault();
-                this.jump(Number(digitMatch) - 1);
+            for (const definition of HOTKEY_DEFINITIONS) {
+                const binding = this.shortcutFor(definition.setting);
+                if (!binding) {
+                    continue;
+                }
+                if (matchHotkey(event, binding)) {
+                    event.preventDefault();
+                    this.runHotkeyAction(definition.action);
+                    return;
+                }
             }
         };
         window.addEventListener("keydown", this.hotkeyHandler, true);
+    }
+
+    isEditableTarget(target) {
+        if (!target || typeof target.closest !== "function") {
+            return false;
+        }
+        if (target.closest("input, textarea, select")) {
+            return true;
+        }
+        const editable = target.closest("[contenteditable]");
+        return !!(editable && editable.getAttribute("contenteditable") !== "false");
+    }
+
+    isInsideDialog(target) {
+        if (!target || typeof target.closest !== "function") {
+            return false;
+        }
+        return !!target.closest(".b3-dialog, .b3-dialog__container, [role='dialog'], dialog");
+    }
+
+    runHotkeyAction(action) {
+        if (action === "prev") {
+            this.step(-1);
+        } else if (action === "next") {
+            this.step(1);
+        } else if (action === "newSession") {
+            this.createSession();
+        } else if (action === "reopenClosed") {
+            this.undoClose();
+        } else if (action === "closeCurrent") {
+            const active = this.store.activeId;
+            if (active && this.isOpen(active)) {
+                this.closeTabById(active);
+            }
+        } else if (action === "pinCurrent") {
+            const current = this.currentSessionId();
+            if (current) {
+                void this.togglePin(current);
+            }
+        } else if (/^jump[1-9]$/.test(action)) {
+            this.jump(Number(action.slice(4)) - 1);
+        }
     }
 
     unbindHotkeys() {
@@ -1246,6 +1621,15 @@ export default class AgentSessionTabs extends Plugin {
             window.removeEventListener("keydown", this.hotkeyHandler, true);
             this.hotkeyHandler = null;
         }
+        if (this.compositionStartHandler) {
+            window.removeEventListener("compositionstart", this.compositionStartHandler, true);
+            this.compositionStartHandler = null;
+        }
+        if (this.compositionEndHandler) {
+            window.removeEventListener("compositionend", this.compositionEndHandler, true);
+            this.compositionEndHandler = null;
+        }
+        this.imeComposing = false;
     }
 
     step(delta) {
@@ -1277,6 +1661,70 @@ export default class AgentSessionTabs extends Plugin {
 
     /* ---------- 诊断 ---------- */
 
+    /**
+     * 兼容性结论（M4）：把面板不存在、选择器命中不足、标签栏未挂载、
+     * 会话接口异常分别归类，供诊断列表与问题反馈直接给出具体失败类型。
+     */
+    compatibilityDiagnosis() {
+        const panel = this.panelElement();
+        if (!panel) {
+            return {code: "panel-missing", labelKey: "diagCompatPanelMissing", level: "info"};
+        }
+        const header = panel.querySelector(HEADER_SELECTOR);
+        const titleEl = panel.querySelector(TITLE_SELECTOR);
+        const menuBtn = panel.querySelector(MENU_BTN_SELECTOR);
+        const newBtn = panel.querySelector(NEW_BTN_SELECTOR);
+        if (!header || !titleEl || !menuBtn || !newBtn) {
+            return {code: "selector-missing", labelKey: "diagCompatSelectorMissing", level: "fail"};
+        }
+        if (!this.tabBar) {
+            return {code: "tab-bar", labelKey: "diagCompatTabBar", level: "warn"};
+        }
+        const last = this.store.lastFetch;
+        if (last && last.at && (last.code !== 0 || last.status === "error")) {
+            return {code: "api-error", labelKey: "diagCompatApiError", level: "warn"};
+        }
+        return {code: "ok", labelKey: "diagCompatOk", level: "ok"};
+    }
+
+    addNotifyLines(add, L) {
+        const permission = systemNotifyPermission();
+        const permissionKey = permission === "granted"
+            ? "diagNotifyGranted"
+            : (permission === "denied"
+                ? "diagNotifyDenied"
+                : (permission === "default" ? "diagNotifyDefault" : "diagNotifyUnsupported"));
+        add(L.diagNotifyPermission, L[permissionKey],
+            permission === "granted" ? "ok" : (permission === "default" ? "info" : "warn"));
+        const mode = COMPLETION_NOTIFY_MODES.includes(this.settings.completionNotify)
+            ? this.settings.completionNotify
+            : DEFAULT_SETTINGS.completionNotify;
+        let effectiveKey;
+        if (mode === "off") {
+            effectiveKey = "diagNotifyEffectiveOff";
+        } else if (mode === "toast") {
+            effectiveKey = "diagNotifyEffectiveToast";
+        } else if (permission === "granted") {
+            effectiveKey = "diagNotifyEffectiveSystem";
+        } else {
+            effectiveKey = "diagNotifyEffectiveFallback";
+        }
+        add(L.diagNotifyEffective, L[effectiveKey],
+            mode === "system" && permission !== "granted" ? "warn" : "ok");
+        const fallback = this.lastNotifyFallback;
+        if (fallback && fallback.reason) {
+            const fallbackKeys = {
+                unsupported: "diagNotifyFallbackUnsupported",
+                denied: "diagNotifyFallbackDenied",
+                default: "diagNotifyFallbackDefault",
+                sendFailed: "diagNotifyFallbackSendFailed",
+            };
+            add(L.diagNotifyFallback, L[fallbackKeys[fallback.reason]] || fallback.reason, "warn");
+        } else {
+            add(L.diagNotifyFallback, L.diagNotifyNoFallback, "ok");
+        }
+    }
+
     collectDiagnostics() {
         const L = this.L;
         const lines = [];
@@ -1290,9 +1738,12 @@ export default class AgentSessionTabs extends Plugin {
 
         const panel = this.panelElement();
         add(L.diagPanel, panel ? L.diagYes : L.diagNo, panel ? "ok" : "info");
+        const compat = this.compatibilityDiagnosis();
+        add(L.diagCompat, L[compat.labelKey], compat.level);
         if (!panel) {
             // 面板都没开，选择器当然是全灭的，那不是故障。
             this.addSyncLines(add, L);
+            this.addNotifyLines(add, L);
             return {lines, text: this.formatDiagnostics(lines)};
         }
 
@@ -1356,6 +1807,7 @@ export default class AgentSessionTabs extends Plugin {
         } else {
             add(L.diagSaveError, L.diagNone, "ok");
         }
+        this.addNotifyLines(add, L);
         return {lines, text: this.formatDiagnostics(lines)};
     }
 

@@ -38,8 +38,10 @@ export class TabBar {
 
         this.el = null;
         this.scroller = null;
+        this.notice = null;
         this.toggleLabel = null;
         this.toggleBadge = null;
+        this.panelId = "";
 
         this.destroyed = false;
         this.nodes = new Map();
@@ -143,6 +145,7 @@ export class TabBar {
             '<svg class="agent-tabs__toggle-icon agent-tabs__toggle-arrow"><use xlink:href="#iconDown"></use></svg>' +
             "</div>" +
             '<div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div>' +
+            '<div class="agent-tabs__notice" data-role="join-notice" hidden></div>' +
             '<div class="agent-tabs__actions">' +
             '<button class="agent-tabs__btn" type="button" data-action="new"></button>' +
             '<button class="agent-tabs__btn" type="button" data-action="picker"></button>' +
@@ -152,8 +155,10 @@ export class TabBar {
 
         this.el = el;
         this.scroller = el.querySelector(".agent-tabs__scroll");
+        this.notice = el.querySelector('[data-role="join-notice"]');
         this.toggleLabel = el.querySelector(".agent-tabs__toggle-label");
         this.toggleBadge = el.querySelector(".agent-tabs__toggle-badge");
+        this.ensurePanelId();
 
         el.addEventListener("click", this.onClick);
         el.addEventListener("contextmenu", this.onContextMenu);
@@ -554,8 +559,42 @@ export class TabBar {
 
     /* ---------- 页签集合 ---------- */
 
+    /**
+     * 固定状态以思源原生置顶为唯一事实来源（0.5.0 M5 裁决）。
+     * 0.4.2 及更早版本的本地 pins 只是兼容镜像，不再单独决定固定显示。
+     */
     isPinnedTab(session) {
-        return this.plugin.isPinned(session.id) || session.pinnedAt > 0;
+        return !!(session && session.pinnedAt > 0);
+    }
+
+    /**
+     * 为页签与对话区建立 aria-controls 关联。优先指向消息区；
+     * 没有消息容器时退回到面板本身，并保证生成的 id 不冲突。
+     */
+    ensurePanelId() {
+        if (this.panelId) {
+            return this.panelId;
+        }
+        if (!this.panel) {
+            return "";
+        }
+        const target = this.panel.querySelector(".agent-chat__messages") || this.panel;
+        if (!target) {
+            return "";
+        }
+        if (target.id) {
+            this.panelId = target.id;
+            return this.panelId;
+        }
+        let candidate = "agent-tabs-conversation";
+        let suffix = 1;
+        while (typeof document !== "undefined" &&
+            document.getElementById && document.getElementById(candidate)) {
+            candidate = "agent-tabs-conversation-" + (++suffix);
+        }
+        target.setAttribute("id", candidate);
+        this.panelId = candidate;
+        return this.panelId;
     }
 
     computeTabs() {
@@ -591,7 +630,10 @@ export class TabBar {
             btn.title = label;
             btn.innerHTML = '<svg><use xlink:href="#' + icon + '"></use></svg>';
         };
-        set("new", L.newSession, "iconAdd");
+        const newLabel = typeof this.plugin.withShortcut === "function"
+            ? this.plugin.withShortcut(L.newSession, "hotkeyNewSession")
+            : L.newSession;
+        set("new", newLabel, "iconAdd");
         set("picker", L.picker, "iconSearch");
         set("more", L.more, "iconMore");
         const toggle = this.el.querySelector('[data-action="toggle"]');
@@ -620,11 +662,20 @@ export class TabBar {
         const maxWidth = clamp(Number(this.settings.maxTabWidth) || 168, 96, 260);
         const tabs = this.computeTabs();
         const focusSnapshot = captureFocus(this.scroller);
+        this.ensurePanelId();
 
         this.el.classList.toggle("agent-tabs--compact", compact);
         this.updateToggleLabel(tabs);
         this.updateUnreadBadge();
+        this.updateJoinNotice(tabs);
 
+        const current = this.store.activeId
+            ? this.store.sessions.find((session) => session.id === this.store.activeId)
+            : null;
+        const hotkeyKey = this.settings.hotkeys
+            ? "H:" + (this.settings.hotkeyCloseCurrent || "") + ":" +
+                (this.settings.hotkeyPinCurrent || "")
+            : "H:off";
         const key = tabs.map((session) => [
             session.id,
             session.title,
@@ -633,7 +684,8 @@ export class TabBar {
             this.store.activeId === session.id ? 1 : 0,
             this.store.isUnread(session.id) ? 1 : 0,
             this.store.pendingSwitchId === session.id ? 1 : 0,
-        ].join("\u0001")).join("\u0002") + "@" + compact + "@" + maxWidth;
+        ].join("\u0001")).join("\u0002") + "@" + compact + "@" + maxWidth + "@" +
+            (this.store.activeId || "") + "@" + (current ? current.title : "") + "@" + hotkeyKey;
 
         if (!force && key === this.renderedKey) {
             return;
@@ -645,7 +697,7 @@ export class TabBar {
         if (tabs.length === 0) {
             this.nodes.clear();
             this.renderedIds = [];
-            this.scroller.innerHTML = '<div class="agent-tabs__empty">' +
+            this.scroller.innerHTML = '<div class="agent-tabs__empty" role="status">' +
                 escapeHtml(L.noOpenTabs) + "</div>";
             this.updateScrollState();
             return;
@@ -714,6 +766,9 @@ export class TabBar {
     }
 
     itemSignature(session, maxWidth) {
+        const shortcutKey = this.settings.hotkeys
+            ? (this.settings.hotkeyCloseCurrent || "") + ":" + (this.settings.hotkeyPinCurrent || "")
+            : "off";
         return [
             session.title,
             session.agentRunning ? 1 : 0,
@@ -723,7 +778,31 @@ export class TabBar {
             this.store.pendingSwitchId === session.id ? 1 : 0,
             maxWidth,
             this.compact ? 1 : 0,
+            shortcutKey,
         ].join("|");
+    }
+
+    /** 当前会话不在标签栏时显示占位提示与「加入标签栏」入口（M3）。 */
+    updateJoinNotice(tabs) {
+        if (!this.notice) {
+            return;
+        }
+        const L = this.L;
+        const currentId = this.store.activeId;
+        const inTabs = !!currentId && tabs.some((session) => session.id === currentId);
+        const current = currentId
+            ? this.store.sessions.find((session) => session.id === currentId)
+            : null;
+        if (!current || inTabs) {
+            this.notice.hidden = true;
+            this.notice.innerHTML = "";
+            return;
+        }
+        this.notice.hidden = false;
+        this.notice.innerHTML = '<span class="agent-tabs__notice-text">' +
+            escapeHtml(L.currentNotInTabs) + "</span>" +
+            '<button class="agent-tabs__notice-btn" type="button" data-action="join">' +
+            escapeHtml(L.joinCurrentMenu) + "</button>";
     }
 
     buildItem(session, maxWidth, focusable) {
@@ -742,6 +821,20 @@ export class TabBar {
             dotClass += " agent-tabs__dot--done";
         }
 
+        const shortcut = (setting) => (typeof this.plugin.shortcutFor === "function"
+            ? this.plugin.shortcutFor(setting)
+            : "");
+        const closeShortcut = shortcut("hotkeyCloseCurrent");
+        const pinShortcut = shortcut("hotkeyPinCurrent");
+        const tipParts = [title];
+        if (pinShortcut) {
+            tipParts.push(L.pin + "：" + pinShortcut);
+        }
+        if (closeShortcut) {
+            tipParts.push(L.close + "：" + closeShortcut);
+        }
+        const tip = tipParts.join(" · ");
+
         const node = document.createElement("div");
         node.className = "agent-tabs__item" +
             (active ? " agent-tabs__item--active" : "") +
@@ -751,8 +844,9 @@ export class TabBar {
         node.setAttribute("data-id", session.id);
         node.setAttribute("draggable", "true");
         node.setAttribute("aria-selected", active ? "true" : "false");
+        node.setAttribute("aria-controls", this.ensurePanelId());
         node.setAttribute("tabindex", focusable ? "0" : "-1");
-        node.setAttribute("title", title);
+        node.setAttribute("title", tip);
         node.style.maxWidth = maxWidth + "px";
 
         const statusParts = [];
@@ -769,11 +863,12 @@ export class TabBar {
         node.setAttribute("aria-label", aria);
 
         node.innerHTML = '<span class="' + dotClass + '"></span>' +
-            (pinned ? '<svg class="agent-tabs__pin"><use xlink:href="#iconPin"></use></svg>' : "") +
+            (pinned ? '<svg class="agent-tabs__pin" aria-hidden="true"><use xlink:href="#iconPin"></use></svg>' : "") +
             '<span class="agent-tabs__label">' + escapeHtml(title) + "</span>" +
             '<button class="agent-tabs__close" type="button" tabindex="-1" aria-label="' +
-            escapeHtml(title + " · " + L.close) + '">' +
-            '<svg><use xlink:href="#iconClose"></use></svg></button>';
+            escapeHtml(title + " · " + L.close + (closeShortcut ? "（" + closeShortcut + "）" : "")) +
+            '" title="' + escapeHtml(L.close + (closeShortcut ? "（" + closeShortcut + "）" : "")) + '">' +
+            '<svg aria-hidden="true"><use xlink:href="#iconClose"></use></svg></button>';
         return node;
     }
 
@@ -787,6 +882,11 @@ export class TabBar {
             (tabs[0].title || L.untitled) : L.noOpenTabs);
         this.toggleLabel.textContent = text;
         this.toggleLabel.setAttribute("title", text);
+        const toggle = this.el && this.el.querySelector('[data-action="toggle"]');
+        if (toggle) {
+            // 折叠后仍要通过悬停看到完整会话标题（可能被 CSS 截断）。
+            toggle.setAttribute("title", text + " · " + (L.switchTabs || L.more));
+        }
     }
 
     updateUnreadBadge() {
@@ -881,6 +981,9 @@ export class TabBar {
                 this.ctx.openMoreMenu(actionEl, this.store.activeId);
             } else if (action === "picker") {
                 this.ctx.openPicker();
+            } else if (action === "join") {
+                this.plugin.joinCurrentTab();
+                this.render(false);
             } else if (action === "toggle") {
                 this.ctx.openCompactMenu(actionEl);
             }
@@ -891,9 +994,14 @@ export class TabBar {
         if (closeEl && itemEl) {
             event.preventDefault();
             event.stopPropagation();
-            this.plugin.closeTab(itemEl.getAttribute("data-id"));
-            this.store.markRead(itemEl.getAttribute("data-id"));
-            this.plugin.queueSave(true);
+            const closeId = itemEl.getAttribute("data-id");
+            if (typeof this.plugin.closeTabById === "function") {
+                this.plugin.closeTabById(closeId);
+            } else {
+                this.plugin.closeTab(closeId);
+                this.store.markRead(closeId);
+                this.plugin.queueSave(true);
+            }
             this.render(false);
             return;
         }
@@ -960,9 +1068,13 @@ export class TabBar {
                 this.ctx.openTabMenu(id, event);
                 break;
             case "Delete":
-                this.plugin.closeTab(id);
-                this.store.markRead(id);
-                this.plugin.queueSave(true);
+                if (typeof this.plugin.closeTabById === "function") {
+                    this.plugin.closeTabById(id);
+                } else {
+                    this.plugin.closeTab(id);
+                    this.store.markRead(id);
+                    this.plugin.queueSave(true);
+                }
                 this.render(false);
                 break;
             default:

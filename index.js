@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.4.2 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.5.0 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -24,6 +24,229 @@ __export(index_exports, {
 });
 module.exports = __toCommonJS(index_exports);
 var import_siyuan3 = require("siyuan");
+
+// src/utils/hotkeys.js
+var HOTKEY_SCOPES = ["visible", "panel"];
+var DEFAULT_HOTKEY_SCOPE = "visible";
+var HOTKEY_DEFINITIONS = Object.freeze([
+  { action: "prev", setting: "hotkeyPrev", labelKey: "hotkeyPrev", defaultBinding: "Ctrl+Alt+ArrowLeft" },
+  { action: "next", setting: "hotkeyNext", labelKey: "hotkeyNext", defaultBinding: "Ctrl+Alt+ArrowRight" },
+  { action: "newSession", setting: "hotkeyNewSession", labelKey: "hotkeyNewSession", defaultBinding: "Ctrl+Alt+T" },
+  { action: "closeCurrent", setting: "hotkeyCloseCurrent", labelKey: "hotkeyCloseCurrent", defaultBinding: "Ctrl+Alt+W" },
+  { action: "pinCurrent", setting: "hotkeyPinCurrent", labelKey: "hotkeyPinCurrent", defaultBinding: "Ctrl+Alt+P" },
+  { action: "reopenClosed", setting: "hotkeyReopenClosed", labelKey: "hotkeyReopenClosed", defaultBinding: "Ctrl+Shift+T" },
+  { action: "jump1", setting: "hotkeyJump1", labelKey: "hotkeyJump", jumpIndex: 1, defaultBinding: "Ctrl+Alt+1" },
+  { action: "jump2", setting: "hotkeyJump2", labelKey: "hotkeyJump", jumpIndex: 2, defaultBinding: "Ctrl+Alt+2" },
+  { action: "jump3", setting: "hotkeyJump3", labelKey: "hotkeyJump", jumpIndex: 3, defaultBinding: "Ctrl+Alt+3" },
+  { action: "jump4", setting: "hotkeyJump4", labelKey: "hotkeyJump", jumpIndex: 4, defaultBinding: "Ctrl+Alt+4" },
+  { action: "jump5", setting: "hotkeyJump5", labelKey: "hotkeyJump", jumpIndex: 5, defaultBinding: "Ctrl+Alt+5" },
+  { action: "jump6", setting: "hotkeyJump6", labelKey: "hotkeyJump", jumpIndex: 6, defaultBinding: "Ctrl+Alt+6" },
+  { action: "jump7", setting: "hotkeyJump7", labelKey: "hotkeyJump", jumpIndex: 7, defaultBinding: "Ctrl+Alt+7" },
+  { action: "jump8", setting: "hotkeyJump8", labelKey: "hotkeyJump", jumpIndex: 8, defaultBinding: "Ctrl+Alt+8" },
+  { action: "jump9", setting: "hotkeyJump9", labelKey: "hotkeyJump", jumpIndex: 9, defaultBinding: "Ctrl+Alt+9" }
+].map((item) => Object.freeze(item)));
+var DEFAULT_HOTKEY_BINDINGS = Object.freeze(Object.fromEntries(
+  HOTKEY_DEFINITIONS.map((item) => [item.setting, item.defaultBinding])
+));
+var MODIFIER_KEYS = {
+  ctrl: "ctrl",
+  control: "ctrl",
+  "⌃": "ctrl",
+  alt: "alt",
+  option: "alt",
+  opt: "alt",
+  "⌥": "alt",
+  shift: "shift",
+  "⇧": "shift",
+  meta: "meta",
+  cmd: "meta",
+  command: "meta",
+  win: "meta",
+  super: "meta",
+  "⌘": "meta"
+};
+var NAMED_KEYS = {
+  arrowleft: "ArrowLeft",
+  arrowright: "ArrowRight",
+  arrowup: "ArrowUp",
+  arrowdown: "ArrowDown",
+  home: "Home",
+  end: "End",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  space: "Space",
+  spacebar: "Space",
+  enter: "Enter",
+  return: "Enter",
+  tab: "Tab",
+  backspace: "Backspace",
+  delete: "Delete",
+  del: "Delete",
+  escape: "Escape",
+  esc: "Escape",
+  insert: "Insert"
+};
+var NAMED_KEYS_BY_CODE = {
+  Space: "Space",
+  Enter: "Enter",
+  NumpadEnter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Escape: "Escape",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown"
+};
+var MODIFIER_ORDER = [
+  { name: "ctrl", label: "Ctrl" },
+  { name: "alt", label: "Alt" },
+  { name: "shift", label: "Shift" },
+  { name: "meta", label: "Meta" }
+];
+function normalizeKeyToken(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const token = raw.trim();
+  if (!token) {
+    return "";
+  }
+  if (token.length === 1) {
+    if (/[a-z]/i.test(token)) {
+      return token.toUpperCase();
+    }
+    if (/[0-9]/.test(token)) {
+      return token;
+    }
+    return "";
+  }
+  const lower = token.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(NAMED_KEYS, lower)) {
+    return NAMED_KEYS[lower];
+  }
+  const fn = /^f([1-9]|1[0-2])$/i.exec(token);
+  if (fn) {
+    return "F" + fn[1];
+  }
+  return "";
+}
+function parseHotkey(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+  const mods = { ctrl: false, alt: false, shift: false, meta: false };
+  let key = "";
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(MODIFIER_KEYS, lower)) {
+      mods[MODIFIER_KEYS[lower]] = true;
+      continue;
+    }
+    const token = normalizeKeyToken(part);
+    if (!token || key) {
+      return null;
+    }
+    key = token;
+  }
+  if (!key || !mods.ctrl && !mods.alt && !mods.meta) {
+    return null;
+  }
+  return { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, meta: mods.meta, key };
+}
+function formatHotkey(parsed) {
+  if (!parsed) {
+    return "";
+  }
+  const parts = [];
+  for (const mod of MODIFIER_ORDER) {
+    if (parsed[mod.name]) {
+      parts.push(mod.label);
+    }
+  }
+  parts.push(parsed.key);
+  return parts.join("+");
+}
+function normalizeHotkey(value) {
+  return formatHotkey(parseHotkey(value));
+}
+function normalizeHotkeyScope(value) {
+  return HOTKEY_SCOPES.includes(value) ? value : DEFAULT_HOTKEY_SCOPE;
+}
+function eventKeyToken(event) {
+  if (!event) {
+    return "";
+  }
+  const fromKey = normalizeKeyToken(typeof event.key === "string" ? event.key : "");
+  if (fromKey) {
+    return fromKey;
+  }
+  const code = typeof event.code === "string" ? event.code : "";
+  if (/^Key[A-Z]$/.test(code)) {
+    return code.slice(3);
+  }
+  if (/^Digit[0-9]$/.test(code)) {
+    return code.slice(5);
+  }
+  if (/^Numpad[0-9]$/.test(code)) {
+    return code.slice(6);
+  }
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    return code;
+  }
+  return NAMED_KEYS_BY_CODE[code] || "";
+}
+function matchHotkey(event, binding) {
+  const parsed = parseHotkey(binding);
+  if (!parsed || !event) {
+    return false;
+  }
+  return !!event.ctrlKey === parsed.ctrl && !!event.altKey === parsed.alt && !!event.shiftKey === parsed.shift && !!event.metaKey === parsed.meta && eventKeyToken(event) === parsed.key;
+}
+function checkHotkeyConflict(settings, setting, value) {
+  const normalized = normalizeHotkey(value);
+  if (!normalized) {
+    return "invalid";
+  }
+  for (const definition of HOTKEY_DEFINITIONS) {
+    if (definition.setting === setting) {
+      continue;
+    }
+    const raw = settings && typeof settings === "object" ? settings[definition.setting] : "";
+    const other = normalizeHotkey(raw) || definition.defaultBinding;
+    if (other === normalized) {
+      return "duplicate";
+    }
+  }
+  return "";
+}
+function hotkeyFromEvent(event) {
+  const key = eventKeyToken(event);
+  if (!key) {
+    return "";
+  }
+  const parsed = {
+    ctrl: !!event.ctrlKey,
+    alt: !!event.altKey,
+    shift: !!event.shiftKey,
+    meta: !!event.metaKey,
+    key
+  };
+  if (!parsed.ctrl && !parsed.alt && !parsed.meta) {
+    return "";
+  }
+  return formatHotkey(parsed);
+}
 
 // src/constants.js
 var API = "/api/ai/agent";
@@ -57,6 +280,12 @@ var COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
 var DEFAULT_SETTINGS = {
   pollInterval: 15,
   hotkeys: true,
+  // 0.5.0：快捷键作用域与可配置键位。默认仍是「面板可见时全局生效」，
+  // 输入框、可编辑区域、打开的对话框与输入法组合期间始终忽略。
+  hotkeyScope: DEFAULT_HOTKEY_SCOPE,
+  ...DEFAULT_HOTKEY_BINDINGS,
+  // 0.5.0：首次挂载时的系统通知授权引导只出现一次。
+  notifyGuideSeen: false,
   maxTabWidth: 168,
   // 其他会话运行结束时的提醒方式：
   // system = 在后台时发系统通知（失败回退思源内提示，前台用思源内提示）；
@@ -2394,6 +2623,21 @@ function sanitizeSettings(raw) {
   }
   settings.completionToast = settings.completionNotify !== "off";
   settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
+  settings.hotkeyScope = normalizeHotkeyScope(settings.hotkeyScope);
+  const usedBindings = /* @__PURE__ */ new Set();
+  for (const definition of HOTKEY_DEFINITIONS) {
+    let value = normalizeHotkey(settings[definition.setting]) || definition.defaultBinding;
+    if (usedBindings.has(value)) {
+      value = definition.defaultBinding;
+    }
+    if (usedBindings.has(value)) {
+      value = "";
+    }
+    settings[definition.setting] = value;
+    if (value) {
+      usedBindings.add(value);
+    }
+  }
   return settings;
 }
 function parseState(raw) {
@@ -2404,7 +2648,8 @@ function parseState(raw) {
     openTabs: [],
     activeTabId: "",
     initialized: false,
-    unread: {}
+    unread: {},
+    compatNotices: {}
   };
   if (!raw || typeof raw !== "object") {
     return empty;
@@ -2420,8 +2665,18 @@ function parseState(raw) {
     activeTabId: typeof raw.activeTabId === "string" ? raw.activeTabId.trim() : "",
     // v1 里 initialized 从来没被写进磁盘，靠「openTabs 存在」推断。
     initialized: typeof raw.initialized === "boolean" ? raw.initialized : Array.isArray(raw.openTabs) ? true : false,
-    unread: {}
+    unread: {},
+    // 0.5.0：兼容性提示按思源版本去重（版本号 -> true）；旧数据没有该字段。
+    compatNotices: {}
   };
+  if (raw.compatNotices && typeof raw.compatNotices === "object" && !Array.isArray(raw.compatNotices)) {
+    for (const version of Object.keys(raw.compatNotices)) {
+      const key = String(version).trim();
+      if (key) {
+        state.compatNotices[key] = !!raw.compatNotices[version];
+      }
+    }
+  }
   if (!isV1 && raw.unread && typeof raw.unread === "object") {
     for (const id of Object.keys(raw.unread)) {
       const key = String(id).trim();
@@ -2453,7 +2708,8 @@ function createStorage(plugin) {
         openTabs: snapshot.openTabs,
         activeTabId: snapshot.activeTabId || "",
         initialized: !!snapshot.initialized,
-        unread: snapshot.unread || {}
+        unread: snapshot.unread || {},
+        compatNotices: snapshot.compatNotices || {}
       };
       return plugin.saveData(STORAGE_NAME, payload);
     }
@@ -2511,8 +2767,10 @@ var TabBar = class {
     this.panel = context.panel;
     this.el = null;
     this.scroller = null;
+    this.notice = null;
     this.toggleLabel = null;
     this.toggleBadge = null;
+    this.panelId = "";
     this.destroyed = false;
     this.nodes = /* @__PURE__ */ new Map();
     this.renderedKey = "";
@@ -2588,11 +2846,13 @@ var TabBar = class {
     const el = document.createElement("div");
     el.className = "agent-tabs";
     el.setAttribute("data-agent-tabs", "1");
-    el.innerHTML = '<div class="agent-tabs__toggle" data-action="toggle" role="button" tabindex="-1" aria-haspopup="menu"><svg class="agent-tabs__toggle-icon agent-tabs__toggle-menu"><use xlink:href="#iconMenu"></use></svg><span class="agent-tabs__toggle-label"></span><span class="agent-tabs__toggle-badge" hidden></span><svg class="agent-tabs__toggle-icon agent-tabs__toggle-arrow"><use xlink:href="#iconDown"></use></svg></div><div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div><div class="agent-tabs__actions"><button class="agent-tabs__btn" type="button" data-action="new"></button><button class="agent-tabs__btn" type="button" data-action="picker"></button><button class="agent-tabs__btn" type="button" data-action="more" aria-haspopup="menu"></button></div>';
+    el.innerHTML = '<div class="agent-tabs__toggle" data-action="toggle" role="button" tabindex="-1" aria-haspopup="menu"><svg class="agent-tabs__toggle-icon agent-tabs__toggle-menu"><use xlink:href="#iconMenu"></use></svg><span class="agent-tabs__toggle-label"></span><span class="agent-tabs__toggle-badge" hidden></span><svg class="agent-tabs__toggle-icon agent-tabs__toggle-arrow"><use xlink:href="#iconDown"></use></svg></div><div class="agent-tabs__scroll" role="tablist" aria-orientation="horizontal"></div><div class="agent-tabs__notice" data-role="join-notice" hidden></div><div class="agent-tabs__actions"><button class="agent-tabs__btn" type="button" data-action="new"></button><button class="agent-tabs__btn" type="button" data-action="picker"></button><button class="agent-tabs__btn" type="button" data-action="more" aria-haspopup="menu"></button></div>';
     this.el = el;
     this.scroller = el.querySelector(".agent-tabs__scroll");
+    this.notice = el.querySelector('[data-role="join-notice"]');
     this.toggleLabel = el.querySelector(".agent-tabs__toggle-label");
     this.toggleBadge = el.querySelector(".agent-tabs__toggle-badge");
+    this.ensurePanelId();
     el.addEventListener("click", this.onClick);
     el.addEventListener("contextmenu", this.onContextMenu);
     el.addEventListener("wheel", this.onWheel, { passive: false });
@@ -2983,8 +3243,40 @@ var TabBar = class {
     return true;
   }
   /* ---------- 页签集合 ---------- */
+  /**
+   * 固定状态以思源原生置顶为唯一事实来源（0.5.0 M5 裁决）。
+   * 0.4.2 及更早版本的本地 pins 只是兼容镜像，不再单独决定固定显示。
+   */
   isPinnedTab(session) {
-    return this.plugin.isPinned(session.id) || session.pinnedAt > 0;
+    return !!(session && session.pinnedAt > 0);
+  }
+  /**
+   * 为页签与对话区建立 aria-controls 关联。优先指向消息区；
+   * 没有消息容器时退回到面板本身，并保证生成的 id 不冲突。
+   */
+  ensurePanelId() {
+    if (this.panelId) {
+      return this.panelId;
+    }
+    if (!this.panel) {
+      return "";
+    }
+    const target = this.panel.querySelector(".agent-chat__messages") || this.panel;
+    if (!target) {
+      return "";
+    }
+    if (target.id) {
+      this.panelId = target.id;
+      return this.panelId;
+    }
+    let candidate = "agent-tabs-conversation";
+    let suffix = 1;
+    while (typeof document !== "undefined" && document.getElementById && document.getElementById(candidate)) {
+      candidate = "agent-tabs-conversation-" + ++suffix;
+    }
+    target.setAttribute("id", candidate);
+    this.panelId = candidate;
+    return this.panelId;
   }
   computeTabs() {
     const byId = new Map(this.store.sessions.map((session) => [session.id, session]));
@@ -3016,7 +3308,8 @@ var TabBar = class {
       btn.title = label;
       btn.innerHTML = '<svg><use xlink:href="#' + icon + '"></use></svg>';
     };
-    set("new", L.newSession, "iconAdd");
+    const newLabel = typeof this.plugin.withShortcut === "function" ? this.plugin.withShortcut(L.newSession, "hotkeyNewSession") : L.newSession;
+    set("new", newLabel, "iconAdd");
     set("picker", L.picker, "iconSearch");
     set("more", L.more, "iconMore");
     const toggle = this.el.querySelector('[data-action="toggle"]');
@@ -3042,9 +3335,13 @@ var TabBar = class {
     const maxWidth = clamp(Number(this.settings.maxTabWidth) || 168, 96, 260);
     const tabs = this.computeTabs();
     const focusSnapshot = captureFocus(this.scroller);
+    this.ensurePanelId();
     this.el.classList.toggle("agent-tabs--compact", compact);
     this.updateToggleLabel(tabs);
     this.updateUnreadBadge();
+    this.updateJoinNotice(tabs);
+    const current = this.store.activeId ? this.store.sessions.find((session) => session.id === this.store.activeId) : null;
+    const hotkeyKey = this.settings.hotkeys ? "H:" + (this.settings.hotkeyCloseCurrent || "") + ":" + (this.settings.hotkeyPinCurrent || "") : "H:off";
     const key = tabs.map((session) => [
       session.id,
       session.title,
@@ -3053,7 +3350,7 @@ var TabBar = class {
       this.store.activeId === session.id ? 1 : 0,
       this.store.isUnread(session.id) ? 1 : 0,
       this.store.pendingSwitchId === session.id ? 1 : 0
-    ].join("")).join("") + "@" + compact + "@" + maxWidth;
+    ].join("")).join("") + "@" + compact + "@" + maxWidth + "@" + (this.store.activeId || "") + "@" + (current ? current.title : "") + "@" + hotkeyKey;
     if (!force && key === this.renderedKey) {
       return;
     }
@@ -3062,7 +3359,7 @@ var TabBar = class {
     if (tabs.length === 0) {
       this.nodes.clear();
       this.renderedIds = [];
-      this.scroller.innerHTML = '<div class="agent-tabs__empty">' + escapeHtml(L.noOpenTabs) + "</div>";
+      this.scroller.innerHTML = '<div class="agent-tabs__empty" role="status">' + escapeHtml(L.noOpenTabs) + "</div>";
       this.updateScrollState();
       return;
     }
@@ -3096,9 +3393,9 @@ var TabBar = class {
     }
     for (let index = 0; index < children.length; index++) {
       const node = children[index];
-      const current = this.scroller.children[index];
-      if (current !== node) {
-        this.scroller.insertBefore(node, current || null);
+      const current2 = this.scroller.children[index];
+      if (current2 !== node) {
+        this.scroller.insertBefore(node, current2 || null);
       }
     }
     while (this.scroller.children.length > children.length) {
@@ -3121,6 +3418,7 @@ var TabBar = class {
     restoreFocus(this.scroller, focusSnapshot);
   }
   itemSignature(session, maxWidth) {
+    const shortcutKey = this.settings.hotkeys ? (this.settings.hotkeyCloseCurrent || "") + ":" + (this.settings.hotkeyPinCurrent || "") : "off";
     return [
       session.title,
       session.agentRunning ? 1 : 0,
@@ -3129,8 +3427,26 @@ var TabBar = class {
       this.store.isUnread(session.id) ? 1 : 0,
       this.store.pendingSwitchId === session.id ? 1 : 0,
       maxWidth,
-      this.compact ? 1 : 0
+      this.compact ? 1 : 0,
+      shortcutKey
     ].join("|");
+  }
+  /** 当前会话不在标签栏时显示占位提示与「加入标签栏」入口（M3）。 */
+  updateJoinNotice(tabs) {
+    if (!this.notice) {
+      return;
+    }
+    const L = this.L;
+    const currentId = this.store.activeId;
+    const inTabs = !!currentId && tabs.some((session) => session.id === currentId);
+    const current = currentId ? this.store.sessions.find((session) => session.id === currentId) : null;
+    if (!current || inTabs) {
+      this.notice.hidden = true;
+      this.notice.innerHTML = "";
+      return;
+    }
+    this.notice.hidden = false;
+    this.notice.innerHTML = '<span class="agent-tabs__notice-text">' + escapeHtml(L.currentNotInTabs) + '</span><button class="agent-tabs__notice-btn" type="button" data-action="join">' + escapeHtml(L.joinCurrentMenu) + "</button>";
   }
   buildItem(session, maxWidth, focusable) {
     const L = this.L;
@@ -3146,14 +3462,26 @@ var TabBar = class {
     } else if (unread) {
       dotClass += " agent-tabs__dot--done";
     }
+    const shortcut = (setting) => typeof this.plugin.shortcutFor === "function" ? this.plugin.shortcutFor(setting) : "";
+    const closeShortcut = shortcut("hotkeyCloseCurrent");
+    const pinShortcut = shortcut("hotkeyPinCurrent");
+    const tipParts = [title];
+    if (pinShortcut) {
+      tipParts.push(L.pin + "：" + pinShortcut);
+    }
+    if (closeShortcut) {
+      tipParts.push(L.close + "：" + closeShortcut);
+    }
+    const tip = tipParts.join(" · ");
     const node = document.createElement("div");
     node.className = "agent-tabs__item" + (active ? " agent-tabs__item--active" : "") + (pinned ? " agent-tabs__item--pinned" : "") + (pending ? " agent-tabs__item--pending" : "");
     node.setAttribute("role", "tab");
     node.setAttribute("data-id", session.id);
     node.setAttribute("draggable", "true");
     node.setAttribute("aria-selected", active ? "true" : "false");
+    node.setAttribute("aria-controls", this.ensurePanelId());
     node.setAttribute("tabindex", focusable ? "0" : "-1");
-    node.setAttribute("title", title);
+    node.setAttribute("title", tip);
     node.style.maxWidth = maxWidth + "px";
     const statusParts = [];
     if (running) {
@@ -3167,7 +3495,7 @@ var TabBar = class {
     }
     const aria = statusParts.length ? title + "，" + statusParts.join("，") : title;
     node.setAttribute("aria-label", aria);
-    node.innerHTML = '<span class="' + dotClass + '"></span>' + (pinned ? '<svg class="agent-tabs__pin"><use xlink:href="#iconPin"></use></svg>' : "") + '<span class="agent-tabs__label">' + escapeHtml(title) + '</span><button class="agent-tabs__close" type="button" tabindex="-1" aria-label="' + escapeHtml(title + " · " + L.close) + '"><svg><use xlink:href="#iconClose"></use></svg></button>';
+    node.innerHTML = '<span class="' + dotClass + '"></span>' + (pinned ? '<svg class="agent-tabs__pin" aria-hidden="true"><use xlink:href="#iconPin"></use></svg>' : "") + '<span class="agent-tabs__label">' + escapeHtml(title) + '</span><button class="agent-tabs__close" type="button" tabindex="-1" aria-label="' + escapeHtml(title + " · " + L.close + (closeShortcut ? "（" + closeShortcut + "）" : "")) + '" title="' + escapeHtml(L.close + (closeShortcut ? "（" + closeShortcut + "）" : "")) + '"><svg aria-hidden="true"><use xlink:href="#iconClose"></use></svg></button>';
     return node;
   }
   updateToggleLabel(tabs) {
@@ -3179,6 +3507,10 @@ var TabBar = class {
     const text = active ? active.title || L.untitled : tabs.length > 0 ? tabs[0].title || L.untitled : L.noOpenTabs;
     this.toggleLabel.textContent = text;
     this.toggleLabel.setAttribute("title", text);
+    const toggle = this.el && this.el.querySelector('[data-action="toggle"]');
+    if (toggle) {
+      toggle.setAttribute("title", text + " · " + (L.switchTabs || L.more));
+    }
   }
   updateUnreadBadge() {
     if (!this.toggleBadge) {
@@ -3269,6 +3601,9 @@ var TabBar = class {
         this.ctx.openMoreMenu(actionEl, this.store.activeId);
       } else if (action === "picker") {
         this.ctx.openPicker();
+      } else if (action === "join") {
+        this.plugin.joinCurrentTab();
+        this.render(false);
       } else if (action === "toggle") {
         this.ctx.openCompactMenu(actionEl);
       }
@@ -3279,9 +3614,14 @@ var TabBar = class {
     if (closeEl && itemEl) {
       event.preventDefault();
       event.stopPropagation();
-      this.plugin.closeTab(itemEl.getAttribute("data-id"));
-      this.store.markRead(itemEl.getAttribute("data-id"));
-      this.plugin.queueSave(true);
+      const closeId = itemEl.getAttribute("data-id");
+      if (typeof this.plugin.closeTabById === "function") {
+        this.plugin.closeTabById(closeId);
+      } else {
+        this.plugin.closeTab(closeId);
+        this.store.markRead(closeId);
+        this.plugin.queueSave(true);
+      }
       this.render(false);
       return;
     }
@@ -3346,9 +3686,13 @@ var TabBar = class {
         this.ctx.openTabMenu(id, event);
         break;
       case "Delete":
-        this.plugin.closeTab(id);
-        this.store.markRead(id);
-        this.plugin.queueSave(true);
+        if (typeof this.plugin.closeTabById === "function") {
+          this.plugin.closeTabById(id);
+        } else {
+          this.plugin.closeTab(id);
+          this.store.markRead(id);
+          this.plugin.queueSave(true);
+        }
         this.render(false);
         break;
       default:
@@ -4732,309 +5076,6 @@ function showSystemNotification(options) {
   }
 }
 
-// src/ui/settings.js
-var activeDialog = null;
-function openSettingsDialog(plugin) {
-  if (activeDialog && activeDialog.element && activeDialog.element.isConnected && activeDialog.element.dataset?.dialogClosing !== "true") {
-    return activeDialog;
-  }
-  const L = plugin.L;
-  const settings = plugin.settings;
-  const gear = plugin.name ? Array.from(document.querySelectorAll(
-    `.b3-card[data-name="${CSS.escape(plugin.name)}"] [data-type="setting"]`
-  )).find((el) => el.isConnected && el.getClientRects().length > 0) || null : null;
-  if (gear && !gear.hasAttribute("tabindex")) {
-    gear.setAttribute("tabindex", "-1");
-  }
-  const dialog = new import_siyuan2.Dialog({
-    title: L.settings,
-    width: "480px",
-    content: '<div class="b3-dialog__content agent-tabs-settings">' + row(
-      "pollInterval",
-      L.pollInterval,
-      '<input class="b3-text-field b3-text-field--text" data-setting="pollInterval" type="number" min="' + SETTINGS_LIMITS.pollInterval[0] + '" max="' + SETTINGS_LIMITS.pollInterval[1] + '" step="5" value="' + settings.pollInterval + '">'
-    ) + row(
-      "maxTabWidth",
-      L.maxTabWidth,
-      '<input class="b3-text-field b3-text-field--text" data-setting="maxTabWidth" type="number" min="' + SETTINGS_LIMITS.maxTabWidth[0] + '" max="' + SETTINGS_LIMITS.maxTabWidth[1] + '" step="8" value="' + settings.maxTabWidth + '">'
-    ) + row(
-      "hotkeys",
-      L.hotkeys,
-      '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' + (settings.hotkeys ? " checked" : "") + ">"
-    ) + row(
-      "completionNotify",
-      L.completionNotify,
-      '<select class="b3-select fn__flex-center" data-setting="completionNotify">' + notifyOption("system", L.completionNotifySystem, settings.completionNotify) + notifyOption("toast", L.completionNotifyToast, settings.completionNotify) + notifyOption("off", L.completionNotifyOff, settings.completionNotify) + "</select>"
-    ) + '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' + row(
-      "contentScanLimit",
-      L.contentScanLimit,
-      '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit" type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '" max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1" value="' + settings.contentScanLimit + '">'
-    ) + row(
-      "persistContentIndex",
-      L.persistContentIndex,
-      '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex" type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">"
-    ) + '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" + row(
-      "contentIndexUsage",
-      L.contentIndexUsage,
-      '<span class="agent-tabs-settings__usage" data-role="content-usage">' + L.contentIndexUsageLoading + "</span>"
-    ) + '<div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>',
-    destroyCallback: () => {
-      const wasActive = activeDialog === dialog;
-      if (wasActive) {
-        activeDialog = null;
-      }
-      if (wasActive && gear && gear.isConnected && gear.getClientRects().length > 0 && (typeof plugin.isAlive !== "function" || plugin.isAlive())) {
-        gear.focus({ preventScroll: true });
-      }
-    }
-  });
-  activeDialog = dialog;
-  const root = dialog.element;
-  const diagBox = root.querySelector('[data-role="diag"]');
-  const usageBox = root.querySelector('[data-role="content-usage"]');
-  const notifyHint = root.querySelector('[data-role="notify-hint"]');
-  let usage = null;
-  const renderNotifyHint = () => {
-    if (!notifyHint) {
-      return;
-    }
-    let text = "";
-    if (settings.completionNotify === "system") {
-      const permission = systemNotifyPermission();
-      if (permission === "denied") {
-        text = L.completionNotifyDenied;
-      } else if (permission === "unsupported") {
-        text = L.completionNotifyUnsupported;
-      }
-    }
-    notifyHint.textContent = text;
-  };
-  const renderUsage = async () => {
-    let stats = null;
-    try {
-      stats = plugin.contentIndex && typeof plugin.contentIndex.diskStats === "function" ? await plugin.contentIndex.diskStats() : null;
-    } catch (error) {
-      stats = null;
-    }
-    usage = stats && stats.available ? stats : null;
-    if (usageBox) {
-      if (!usage) {
-        usageBox.textContent = L.contentIndexUsageFailed;
-      } else if (!usage.entries) {
-        usageBox.textContent = L.contentIndexUsageNone;
-      } else {
-        usageBox.textContent = fillLabel(L.contentIndexUsageValue, {
-          count: usage.entries,
-          size: formatBytes(usage.totalBytes),
-          bytes: usage.totalBytes
-        });
-      }
-    }
-    return usage;
-  };
-  root.addEventListener("click", async (event) => {
-    const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
-    if (!target) {
-      return;
-    }
-    const action = target.getAttribute("data-action");
-    if (action === "diagnose") {
-      const diagnostics = plugin.collectDiagnostics();
-      diagBox.textContent = diagnostics.text;
-      console.log(diagnostics.text);
-      return;
-    }
-    if (action === "clear-content") {
-      const confirmed = await confirmClear(L);
-      if (!confirmed) {
-        return;
-      }
-      const original = target.textContent;
-      target.disabled = true;
-      try {
-        await plugin.contentIndex.clearDisk();
-        settings.persistContentIndex = false;
-        const toggle = root.querySelector('[data-setting="persistContentIndex"]');
-        if (toggle) {
-          toggle.checked = false;
-        }
-        plugin.queueSave(true);
-        target.textContent = L.contentCleared;
-        void renderUsage();
-      } catch (error) {
-        target.textContent = L.contentClearFailed;
-      }
-      window.setTimeout(() => {
-        target.textContent = original;
-        target.disabled = false;
-      }, 1600);
-      return;
-    }
-    if (action === "copy") {
-      const text = diagBox.textContent || "";
-      if (!text) {
-        return;
-      }
-      try {
-        await navigator.clipboard.writeText(text);
-        const original = target.textContent;
-        target.textContent = L.diagnoseCopied;
-        window.setTimeout(() => {
-          target.textContent = original;
-        }, 1200);
-      } catch (error) {
-        (0, import_siyuan2.showMessage)(text, 6e3);
-      }
-    }
-  });
-  root.addEventListener("change", async (event) => {
-    const target = event.target;
-    if (!(target instanceof Element)) {
-      return;
-    }
-    const key = target.getAttribute("data-setting");
-    if (!key) {
-      return;
-    }
-    if (key === "persistContentIndex") {
-      if (target.checked) {
-        const confirmed = await confirmDialog({
-          title: L.persistEnableTitle,
-          content: L.persistEnableConfirm,
-          cancelLabel: L.cancel,
-          okLabel: L.persistEnableOk
-        });
-        if (!confirmed) {
-          target.checked = false;
-          return;
-        }
-        settings.persistContentIndex = true;
-        plugin.queueSave(true);
-        return;
-      }
-      settings.persistContentIndex = false;
-      plugin.queueSave(true);
-      const stats = await renderUsage();
-      if (stats && stats.entries > 0) {
-        const clear = await confirmDialog({
-          title: L.persistDisableTitle,
-          content: fillLabel(L.persistDisableConfirm, {
-            count: stats.entries,
-            size: formatBytes(stats.totalBytes),
-            bytes: stats.totalBytes
-          }),
-          cancelLabel: L.persistDisableKeep,
-          okLabel: L.persistDisableClear
-        });
-        if (clear) {
-          try {
-            await plugin.contentIndex.clearDisk();
-            (0, import_siyuan2.showMessage)(L.contentCleared, 3e3);
-          } catch (error) {
-            (0, import_siyuan2.showMessage)(L.contentClearFailed, 4e3, "error");
-          }
-          await renderUsage();
-        }
-      }
-      return;
-    }
-    if (key === "completionNotify") {
-      const value = target.value;
-      settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value) ? value : DEFAULT_SETTINGS.completionNotify;
-      settings.completionToast = settings.completionNotify !== "off";
-      target.value = settings.completionNotify;
-      if (settings.completionNotify === "system" && systemNotifyPermission() === "default") {
-        await requestSystemNotifyPermission();
-      }
-      renderNotifyHint();
-      plugin.queueSave(true);
-      return;
-    }
-    if (key === "hotkeys") {
-      settings.hotkeys = !!target.checked;
-      plugin.applyHotkeys();
-    } else if (key === "contentScanLimit") {
-      settings[key] = normalizeContentScanLimit(target.value);
-      target.value = String(settings[key]);
-    } else {
-      const value = Number(target.value);
-      const limits = SETTINGS_LIMITS[key];
-      if (!limits || !Number.isFinite(value)) {
-        return;
-      }
-      settings[key] = clamp(Math.round(value), limits[0], limits[1]);
-      target.value = String(settings[key]);
-      if (key === "pollInterval" && plugin.tabBar) {
-        plugin.tabBar.schedule();
-      }
-      if (key === "maxTabWidth" && plugin.tabBar) {
-        plugin.tabBar.render(true);
-      }
-    }
-    plugin.queueSave(true);
-  });
-  renderNotifyHint();
-  void renderUsage();
-  return dialog;
-}
-function confirmDialog(options) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (value) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      dialog.destroy();
-      resolve(value);
-    };
-    const dialog = new import_siyuan2.Dialog({
-      title: options.title,
-      width: options.width || "360px",
-      content: '<div class="b3-dialog__content"><div class="b3-dialog__action">' + options.content + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--text" data-action="cancel">' + options.cancelLabel + '</button><button class="b3-button b3-button--cancel" data-action="ok">' + options.okLabel + "</button></div></div>"
-    });
-    dialog.element.addEventListener("click", (event) => {
-      const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
-      if (!target) {
-        return;
-      }
-      done(target.getAttribute("data-action") === "ok");
-    });
-    dialog.element.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        done(false);
-      }
-    });
-  });
-}
-function confirmClear(L) {
-  return confirmDialog({
-    title: L.contentClearTitle,
-    content: L.contentClearConfirm,
-    cancelLabel: L.cancel,
-    okLabel: L.confirm
-  });
-}
-function notifyOption(value, label, current) {
-  return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
-}
-function fillLabel(template, values) {
-  return String(template).replace(/\$\{(\w+)\}/g, (match, name) => Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
-}
-function formatBytes(bytes) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) {
-    return value + " B";
-  }
-  if (value < 1024 * 1024) {
-    return (value / 1024).toFixed(1) + " KB";
-  }
-  return (value / (1024 * 1024)).toFixed(1) + " MB";
-}
-function row(setting, label, control) {
-  return '<div class="agent-tabs-settings__row" data-row="' + setting + '"><span class="agent-tabs-settings__label">' + label + "</span>" + control + "</div>";
-}
-
 // src/utils/labels.js
 var FALLBACK_LABELS = {
   noOpenTabs: "暂无打开的页签",
@@ -5075,7 +5116,7 @@ var FALLBACK_LABELS = {
   renameUnavailable: "这个版本的会话列表里找不到可确认的重命名按钮，请到会话管理里手动重命名",
   deleteUnavailable: "这个版本的会话列表里找不到可确认的删除入口，请到会话管理里手动删除",
   hint: "标签栏只显示你打开过的会话。点击「＋」新建，或从「会话管理」打开其他会话。",
-  arrowHint: "Ctrl+Alt+←/→ 切换页签，Ctrl+Alt+1~9 跳转，Ctrl+Alt+T 新建会话",
+  arrowHint: "默认 Ctrl+Alt+←/→ 切换页签，Ctrl+Alt+1~9 跳转，Ctrl+Alt+T 新建，Ctrl+Shift+T 撤销关闭；可在设置中修改",
   diagnose: "检查兼容性",
   diagnoseCopy: "复制诊断结果",
   diagnoseCopied: "已复制",
@@ -5192,13 +5233,596 @@ var FALLBACK_LABELS = {
   // 手动刷新的结果反馈
   refreshPartial: "只同步到 ${count} 个会话，可能不完整",
   refreshAborted: "标签栏还没准备好，请稍后再试",
-  refreshFailed: "刷新失败，请稍后再试"
+  refreshFailed: "刷新失败，请稍后再试",
+  // 0.5.0 系统通知权限完整流程（M1）
+  notifyStatus: "系统通知权限",
+  notifyStatusGranted: "已授权",
+  notifyStatusDefault: "尚未授权",
+  notifyStatusDenied: "已拒绝",
+  notifyStatusUnsupported: "当前环境不支持",
+  notifyGrant: "授权系统通知",
+  notifyTest: "测试通知",
+  notifyTestTitle: "Agent Session Tabs 测试通知",
+  notifyTestBody: "这是一条测试通知；看到它说明系统通知可用。",
+  notifyTestSuccess: "测试通知已发送",
+  notifyTestFailed: "测试通知发送失败，请检查系统或浏览器通知设置",
+  notifyEffectiveSystem: "当前生效：后台使用系统通知，前台使用思源内提示。",
+  notifyEffectiveFallback: "当前生效：后台系统通知不可用，回退为思源内提示（后台可能不可见）。",
+  notifyEffectiveToast: "当前生效：仅思源内提示。",
+  notifyEffectiveOff: "当前生效：不提醒。",
+  notifyGuideOnce: "系统通知尚未授权。打开插件设置中的「系统通知权限」可手动授权；未授权时后台完成提醒会回退为思源内提示。",
+  notifySwitchToast: "改为仅思源内提示",
+  notifySwitchOff: "关闭提醒",
+  notifyDeniedVisible: "权限已拒绝：后台会回退为思源内提示，但后台可能看不到。建议改为「仅思源内提示」或关闭提醒。",
+  // 0.5.0 快捷键（M2 / O2）
+  hotkeyPrev: "切换到上一个页签",
+  hotkeyNext: "切换到下一个页签",
+  hotkeyNewSession: "新建会话",
+  hotkeyCloseCurrent: "关闭当前页签",
+  hotkeyPinCurrent: "固定或取消固定当前会话",
+  hotkeyReopenClosed: "重新打开刚关闭的页签",
+  hotkeyJump: "跳转到第 ${n} 个页签",
+  hotkeyScope: "快捷键生效范围",
+  hotkeyScopeVisible: "面板可见时生效（默认）",
+  hotkeyScopePanel: "仅在智能体面板聚焦时生效",
+  hotkeyScopeHint: "输入框、可编辑区域、打开的思源对话框和输入法组合期间始终忽略快捷键；隐藏窗口、不可见面板或已销毁的标签栏不响应。",
+  hotkeySettings: "快捷键设置",
+  hotkeyHelp: "快捷键帮助 (?)",
+  hotkeyHelpTitle: "快捷键帮助",
+  hotkeyHelpDisabled: "快捷键总开关已关闭，所有快捷键当前不生效。",
+  hotkeyOff: "已关闭",
+  hotkeyHelpClose: "关闭",
+  hotkeyHelpRelation: "固定状态与思源原生置顶保持一致；页签保持打开顺序，不设固定区。",
+  hotkeyHelpRules: "输入框、可编辑区域、对话框与输入法组合期间不会触发；隐藏窗口和不可见面板不会响应。",
+  hotkeyReset: "恢复默认快捷键",
+  hotkeyResetDone: "已恢复默认快捷键",
+  hotkeyModify: "修改",
+  hotkeyRecording: "请按键…",
+  hotkeyRecordPrompt: "请按下新的组合键（Esc 取消）",
+  hotkeyInvalid: "键位无效：需要至少一个 Ctrl / Alt / Meta 修饰键和一个主键",
+  hotkeyDuplicate: "该键位与「${name}」冲突，请换一个",
+  hotkeyShortcut: "快捷键：${key}",
+  hotkeyNoBinding: "未设置",
+  hotkeyConflictNotSave: "快捷键冲突，未保存",
+  hotkeySaved: "快捷键已保存",
+  // 0.5.0 关闭当前/最后/全部页签（M3）与撤销关闭（O1）
+  currentNotInTabs: "当前会话未加入标签栏",
+  currentNotInTabsTitle: "当前会话：${title}（未加入标签栏）",
+  joinCurrent: "加入标签栏",
+  joinCurrentMenu: "把当前会话加入标签栏",
+  joinedCurrent: "已加入标签栏",
+  noOpenTabsCurrent: "暂无打开的页签，当前会话仍在显示",
+  reopenClosed: "重新打开刚关闭的页签",
+  undoClose: "撤销关闭",
+  reopenedCount: "已重新打开 ${count} 个页签",
+  nothingToUndo: "没有可撤销的关闭记录",
+  // 0.5.0 兼容性提示与诊断（M4）
+  compatNoticeMount: "智能体面板结构可能已变化，标签栏暂时无法挂载。请打开设置中的「检查兼容性」查看诊断，并使用「复制诊断结果」反馈问题。",
+  compatNoticePanelMissing: "等待智能体面板超时，标签栏暂时无法挂载。请打开智能体面板后重试；可打开设置中的「检查兼容性」查看诊断并复制诊断结果。",
+  diagCompat: "兼容性结论",
+  diagCompatOk: "正常",
+  diagCompatPanelMissing: "面板不存在",
+  diagCompatSelectorMissing: "选择器命中不足",
+  diagCompatApiError: "会话接口返回异常",
+  diagCompatTabBar: "标签栏未挂载",
+  diagNotifyPermission: "系统通知权限",
+  diagNotifyEffective: "当前提醒出口",
+  diagNotifyFallback: "最近一次后台回退",
+  diagNotifyUnsupported: "不支持",
+  diagNotifyDefault: "未授权",
+  diagNotifyDenied: "已拒绝",
+  diagNotifyGranted: "已授权",
+  diagNotifyNoFallback: "无",
+  diagNotifyFallbackUnsupported: "环境不支持，已回退为思源内提示",
+  diagNotifyFallbackDenied: "权限被拒绝，已回退为思源内提示",
+  diagNotifyFallbackDefault: "权限尚未授权，已回退为思源内提示",
+  diagNotifyFallbackSendFailed: "发送失败，已回退为思源内提示",
+  diagNotifyEffectiveSystem: "后台系统通知 / 前台思源内提示",
+  diagNotifyEffectiveFallback: "回退为思源内提示（后台可能不可见）",
+  diagNotifyEffectiveToast: "仅思源内提示",
+  diagNotifyEffectiveOff: "不提醒"
 };
 
+// src/ui/settings.js
+var activeDialog = null;
+function openSettingsDialog(plugin) {
+  if (activeDialog && activeDialog.element && activeDialog.element.isConnected && activeDialog.element.dataset?.dialogClosing !== "true") {
+    return activeDialog;
+  }
+  const L = Object.assign({}, FALLBACK_LABELS, plugin.L || {});
+  const settings = plugin.settings;
+  const gear = plugin.name ? Array.from(document.querySelectorAll(
+    `.b3-card[data-name="${CSS.escape(plugin.name)}"] [data-type="setting"]`
+  )).find((el) => el.isConnected && el.getClientRects().length > 0) || null : null;
+  if (gear && !gear.hasAttribute("tabindex")) {
+    gear.setAttribute("tabindex", "-1");
+  }
+  const dialog = new import_siyuan2.Dialog({
+    title: L.settings,
+    width: "480px",
+    content: '<div class="b3-dialog__content agent-tabs-settings">' + row(
+      "pollInterval",
+      L.pollInterval,
+      '<input class="b3-text-field b3-text-field--text" data-setting="pollInterval" type="number" min="' + SETTINGS_LIMITS.pollInterval[0] + '" max="' + SETTINGS_LIMITS.pollInterval[1] + '" step="5" value="' + settings.pollInterval + '">'
+    ) + row(
+      "maxTabWidth",
+      L.maxTabWidth,
+      '<input class="b3-text-field b3-text-field--text" data-setting="maxTabWidth" type="number" min="' + SETTINGS_LIMITS.maxTabWidth[0] + '" max="' + SETTINGS_LIMITS.maxTabWidth[1] + '" step="8" value="' + settings.maxTabWidth + '">'
+    ) + row(
+      "hotkeys",
+      L.hotkeys,
+      '<input class="b3-switch fn__flex-center" data-setting="hotkeys" type="checkbox"' + (settings.hotkeys ? " checked" : "") + ">"
+    ) + row(
+      "completionNotify",
+      L.completionNotify,
+      '<select class="b3-select fn__flex-center" data-setting="completionNotify">' + notifyOption("system", L.completionNotifySystem, settings.completionNotify) + notifyOption("toast", L.completionNotifyToast, settings.completionNotify) + notifyOption("off", L.completionNotifyOff, settings.completionNotify) + "</select>"
+    ) + '<div class="agent-tabs-settings__hint" data-role="notify-hint"></div>' + row(
+      "notifyStatus",
+      L.notifyStatus,
+      '<span class="agent-tabs-settings__usage" data-role="notify-status"></span>'
+    ) + '<div class="agent-tabs-settings__hint" data-role="notify-effective"></div><div class="agent-tabs-settings__actions" data-role="notify-actions"></div>' + row(
+      "contentScanLimit",
+      L.contentScanLimit,
+      '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit" type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '" max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1" value="' + settings.contentScanLimit + '">'
+    ) + row(
+      "persistContentIndex",
+      L.persistContentIndex,
+      '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex" type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">"
+    ) + '<div class="agent-tabs-settings__hint" data-role="persist-hint">' + L.persistHint + "</div>" + row(
+      "contentIndexUsage",
+      L.contentIndexUsage,
+      '<span class="agent-tabs-settings__usage" data-role="content-usage">' + L.contentIndexUsageLoading + "</span>"
+    ) + '<div class="agent-tabs-settings__section"><div class="agent-tabs-settings__section-title">' + L.hotkeySettings + '</div><div class="agent-tabs-settings__hint" data-role="hotkey-hint">' + L.arrowHint + "<br>" + L.hotkeyScopeHint + "</div>" + row(
+      "hotkeyScope",
+      L.hotkeyScope,
+      '<select class="b3-select fn__flex-center" data-setting="hotkeyScope"><option value="visible"' + (settings.hotkeyScope === "visible" ? " selected" : "") + ">" + L.hotkeyScopeVisible + '</option><option value="panel"' + (settings.hotkeyScope === "panel" ? " selected" : "") + ">" + L.hotkeyScopePanel + "</option></select>"
+    ) + HOTKEY_DEFINITIONS.map((definition) => hotkeyRow(definition, settings, L)).join("") + '<div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="reset-hotkeys">' + L.hotkeyReset + '</button><button class="b3-button b3-button--outline" data-action="hotkey-help">' + L.hotkeyHelp + '</button></div></div><div class="agent-tabs-settings__hint">' + L.hint + "<br>" + L.arrowHint + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="diagnose">' + L.diagnose + '</button><button class="b3-button b3-button--outline" data-action="copy">' + L.diagnoseCopy + '</button><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + '</button></div><pre class="agent-tabs-settings__diag" data-role="diag"></pre></div>',
+    destroyCallback: () => {
+      const wasActive = activeDialog === dialog;
+      if (wasActive) {
+        activeDialog = null;
+      }
+      if (typeof stopRecording === "function") {
+        stopRecording();
+      }
+      if (wasActive && gear && gear.isConnected && gear.getClientRects().length > 0 && (typeof plugin.isAlive !== "function" || plugin.isAlive())) {
+        gear.focus({ preventScroll: true });
+      }
+    }
+  });
+  activeDialog = dialog;
+  const root = dialog.element;
+  const diagBox = root.querySelector('[data-role="diag"]');
+  const usageBox = root.querySelector('[data-role="content-usage"]');
+  const notifyHint = root.querySelector('[data-role="notify-hint"]');
+  const notifyStatus = root.querySelector('[data-role="notify-status"]');
+  const notifyEffective = root.querySelector('[data-role="notify-effective"]');
+  const notifyActions = root.querySelector('[data-role="notify-actions"]');
+  const hotkeyScopeSelect = root.querySelector('[data-setting="hotkeyScope"]');
+  let usage = null;
+  let recordingSetting = "";
+  let recordingButton = null;
+  const stopRecording = () => {
+    if (recordingButton) {
+      recordingButton.textContent = L.hotkeyModify;
+      recordingButton.disabled = false;
+    }
+    recordingSetting = "";
+    recordingButton = null;
+  };
+  const findConflictName = (setting, binding) => {
+    for (const definition of HOTKEY_DEFINITIONS) {
+      if (definition.setting === setting) {
+        continue;
+      }
+      const raw = settings[definition.setting];
+      if (raw === "") {
+        continue;
+      }
+      const other = normalizeHotkey(raw) || definition.defaultBinding;
+      if (other === binding) {
+        return hotkeyLabel(definition, L);
+      }
+    }
+    return "";
+  };
+  const renderNotifyState = () => {
+    const permission = systemNotifyPermission();
+    const mode = COMPLETION_NOTIFY_MODES.includes(settings.completionNotify) ? settings.completionNotify : DEFAULT_SETTINGS.completionNotify;
+    if (notifyHint) {
+      let text = "";
+      if (mode === "system") {
+        if (permission === "denied") {
+          text = L.completionNotifyDenied;
+        } else if (permission === "unsupported") {
+          text = L.completionNotifyUnsupported;
+        } else if (permission === "default") {
+          text = L.notifyGuideOnce;
+        }
+      }
+      notifyHint.textContent = text;
+    }
+    if (notifyStatus) {
+      notifyStatus.textContent = permission === "granted" ? L.notifyStatusGranted : permission === "denied" ? L.notifyStatusDenied : permission === "unsupported" ? L.notifyStatusUnsupported : L.notifyStatusDefault;
+    }
+    if (notifyEffective) {
+      let effective;
+      if (mode === "off") {
+        effective = L.notifyEffectiveOff;
+      } else if (mode === "toast") {
+        effective = L.notifyEffectiveToast;
+      } else if (permission === "granted") {
+        effective = L.notifyEffectiveSystem;
+      } else {
+        effective = L.notifyEffectiveFallback;
+      }
+      notifyEffective.textContent = effective;
+    }
+    if (notifyActions) {
+      let buttons = "";
+      if (mode === "system" && permission === "default") {
+        buttons += '<button class="b3-button b3-button--outline" data-action="grant-notify">' + L.notifyGrant + "</button>";
+      }
+      if (permission === "granted") {
+        buttons += '<button class="b3-button b3-button--outline" data-action="test-notify">' + L.notifyTest + "</button>";
+      }
+      if (mode === "system" && (permission === "denied" || permission === "unsupported")) {
+        buttons += '<button class="b3-button b3-button--outline" data-action="notify-toast">' + L.notifySwitchToast + '</button><button class="b3-button b3-button--outline" data-action="notify-off">' + L.notifySwitchOff + "</button>";
+      }
+      notifyActions.innerHTML = buttons;
+    }
+  };
+  const onRecordKeydown = (event) => {
+    if (!recordingSetting) {
+      return;
+    }
+    if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) {
+      return;
+    }
+    if (event.key === "Escape") {
+      stopRecording();
+      return;
+    }
+    const binding = hotkeyFromEvent(event);
+    if (!binding) {
+      (0, import_siyuan2.showMessage)(L.hotkeyInvalid, 3e3, "error");
+      stopRecording();
+      return;
+    }
+    const setting = recordingSetting;
+    if (checkHotkeyConflict(settings, setting, binding)) {
+      const name = findConflictName(setting, binding) || L.hotkeySettings;
+      (0, import_siyuan2.showMessage)(L.hotkeyDuplicate.replace("${name}", name), 3e3, "error");
+      stopRecording();
+      return;
+    }
+    settings[setting] = binding;
+    plugin.queueSave(true);
+    if (typeof plugin.applyHotkeys === "function") {
+      plugin.applyHotkeys();
+    }
+    const valueEl = root.querySelector('[data-hotkey-value="' + setting + '"]');
+    if (valueEl) {
+      valueEl.textContent = binding;
+    }
+    (0, import_siyuan2.showMessage)(L.hotkeySaved, 2e3);
+    stopRecording();
+  };
+  root.addEventListener("keydown", onRecordKeydown, true);
+  const renderUsage = async () => {
+    let stats = null;
+    try {
+      stats = plugin.contentIndex && typeof plugin.contentIndex.diskStats === "function" ? await plugin.contentIndex.diskStats() : null;
+    } catch (error) {
+      stats = null;
+    }
+    usage = stats && stats.available ? stats : null;
+    if (usageBox) {
+      if (!usage) {
+        usageBox.textContent = L.contentIndexUsageFailed;
+      } else if (!usage.entries) {
+        usageBox.textContent = L.contentIndexUsageNone;
+      } else {
+        usageBox.textContent = fillLabel(L.contentIndexUsageValue, {
+          count: usage.entries,
+          size: formatBytes(usage.totalBytes),
+          bytes: usage.totalBytes
+        });
+      }
+    }
+    return usage;
+  };
+  root.addEventListener("click", async (event) => {
+    const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
+    if (!target) {
+      return;
+    }
+    const action = target.getAttribute("data-action");
+    if (action === "grant-notify") {
+      await requestSystemNotifyPermission();
+      renderNotifyState();
+      return;
+    }
+    if (action === "test-notify") {
+      const shown = showSystemNotification({ title: L.notifyTestTitle, body: L.notifyTestBody });
+      if (shown) {
+        (0, import_siyuan2.showMessage)(L.notifyTestSuccess, 2500);
+      } else {
+        (0, import_siyuan2.showMessage)(L.notifyTestFailed, 4e3, "error");
+      }
+      return;
+    }
+    if (action === "notify-toast" || action === "notify-off") {
+      settings.completionNotify = action === "notify-toast" ? "toast" : "off";
+      settings.completionToast = settings.completionNotify !== "off";
+      const select = root.querySelector('[data-setting="completionNotify"]');
+      if (select) {
+        select.value = settings.completionNotify;
+      }
+      plugin.queueSave(true);
+      renderNotifyState();
+      return;
+    }
+    if (action === "record-hotkey") {
+      const setting = target.getAttribute("data-hotkey-setting");
+      const definition = HOTKEY_DEFINITIONS.find((item) => item.setting === setting);
+      if (!definition) {
+        return;
+      }
+      stopRecording();
+      recordingSetting = setting;
+      recordingButton = target;
+      target.textContent = L.hotkeyRecording;
+      if (typeof target.focus === "function") {
+        target.focus();
+      }
+      return;
+    }
+    if (action === "reset-hotkeys") {
+      stopRecording();
+      for (const definition of HOTKEY_DEFINITIONS) {
+        settings[definition.setting] = definition.defaultBinding;
+        const valueEl = root.querySelector('[data-hotkey-value="' + definition.setting + '"]');
+        if (valueEl) {
+          valueEl.textContent = definition.defaultBinding;
+        }
+      }
+      settings.hotkeyScope = DEFAULT_HOTKEY_SCOPE;
+      if (hotkeyScopeSelect) {
+        hotkeyScopeSelect.value = settings.hotkeyScope;
+      }
+      if (typeof plugin.applyHotkeys === "function") {
+        plugin.applyHotkeys();
+      }
+      plugin.queueSave(true);
+      (0, import_siyuan2.showMessage)(L.hotkeyResetDone, 2e3);
+      return;
+    }
+    if (action === "hotkey-help") {
+      if (typeof plugin.openHotkeyHelp === "function") {
+        plugin.openHotkeyHelp();
+      }
+      return;
+    }
+    if (action === "diagnose") {
+      const diagnostics = plugin.collectDiagnostics();
+      diagBox.textContent = diagnostics.text;
+      console.log(diagnostics.text);
+      return;
+    }
+    if (action === "clear-content") {
+      const confirmed = await confirmClear(L);
+      if (!confirmed) {
+        return;
+      }
+      const original = target.textContent;
+      target.disabled = true;
+      try {
+        await plugin.contentIndex.clearDisk();
+        settings.persistContentIndex = false;
+        const toggle = root.querySelector('[data-setting="persistContentIndex"]');
+        if (toggle) {
+          toggle.checked = false;
+        }
+        plugin.queueSave(true);
+        target.textContent = L.contentCleared;
+        void renderUsage();
+      } catch (error) {
+        target.textContent = L.contentClearFailed;
+      }
+      window.setTimeout(() => {
+        target.textContent = original;
+        target.disabled = false;
+      }, 1600);
+      return;
+    }
+    if (action === "copy") {
+      const text = diagBox.textContent || "";
+      if (!text) {
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(text);
+        const original = target.textContent;
+        target.textContent = L.diagnoseCopied;
+        window.setTimeout(() => {
+          target.textContent = original;
+        }, 1200);
+      } catch (error) {
+        (0, import_siyuan2.showMessage)(text, 6e3);
+      }
+    }
+  });
+  root.addEventListener("change", async (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    const key = target.getAttribute("data-setting");
+    if (!key) {
+      return;
+    }
+    if (key === "persistContentIndex") {
+      if (target.checked) {
+        const confirmed = await confirmDialog({
+          title: L.persistEnableTitle,
+          content: L.persistEnableConfirm,
+          cancelLabel: L.cancel,
+          okLabel: L.persistEnableOk
+        });
+        if (!confirmed) {
+          target.checked = false;
+          return;
+        }
+        settings.persistContentIndex = true;
+        plugin.queueSave(true);
+        return;
+      }
+      settings.persistContentIndex = false;
+      plugin.queueSave(true);
+      const stats = await renderUsage();
+      if (stats && stats.entries > 0) {
+        const clear = await confirmDialog({
+          title: L.persistDisableTitle,
+          content: fillLabel(L.persistDisableConfirm, {
+            count: stats.entries,
+            size: formatBytes(stats.totalBytes),
+            bytes: stats.totalBytes
+          }),
+          cancelLabel: L.persistDisableKeep,
+          okLabel: L.persistDisableClear
+        });
+        if (clear) {
+          try {
+            await plugin.contentIndex.clearDisk();
+            (0, import_siyuan2.showMessage)(L.contentCleared, 3e3);
+          } catch (error) {
+            (0, import_siyuan2.showMessage)(L.contentClearFailed, 4e3, "error");
+          }
+          await renderUsage();
+        }
+      }
+      return;
+    }
+    if (key === "completionNotify") {
+      const value = target.value;
+      settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value) ? value : DEFAULT_SETTINGS.completionNotify;
+      settings.completionToast = settings.completionNotify !== "off";
+      target.value = settings.completionNotify;
+      renderNotifyState();
+      plugin.queueSave(true);
+      return;
+    }
+    if (key === "hotkeys") {
+      settings.hotkeys = !!target.checked;
+      plugin.applyHotkeys();
+    } else if (key === "hotkeyScope") {
+      settings.hotkeyScope = normalizeHotkeyScope(target.value);
+      target.value = settings.hotkeyScope;
+      plugin.applyHotkeys();
+    } else if (key === "contentScanLimit") {
+      settings[key] = normalizeContentScanLimit(target.value);
+      target.value = String(settings[key]);
+    } else {
+      const value = Number(target.value);
+      const limits = SETTINGS_LIMITS[key];
+      if (!limits || !Number.isFinite(value)) {
+        return;
+      }
+      settings[key] = clamp(Math.round(value), limits[0], limits[1]);
+      target.value = String(settings[key]);
+      if (key === "pollInterval" && plugin.tabBar) {
+        plugin.tabBar.schedule();
+      }
+      if (key === "maxTabWidth" && plugin.tabBar) {
+        plugin.tabBar.render(true);
+      }
+    }
+    plugin.queueSave(true);
+  });
+  renderNotifyState();
+  void renderUsage();
+  return dialog;
+}
+function confirmDialog(options) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      dialog.destroy();
+      resolve(value);
+    };
+    const dialog = new import_siyuan2.Dialog({
+      title: options.title,
+      width: options.width || "360px",
+      content: '<div class="b3-dialog__content"><div class="b3-dialog__action">' + options.content + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--text" data-action="cancel">' + options.cancelLabel + '</button><button class="b3-button b3-button--cancel" data-action="ok">' + options.okLabel + "</button></div></div>"
+    });
+    dialog.element.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("[data-action]") : null;
+      if (!target) {
+        return;
+      }
+      done(target.getAttribute("data-action") === "ok");
+    });
+    dialog.element.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        done(false);
+      }
+    });
+  });
+}
+function confirmClear(L) {
+  return confirmDialog({
+    title: L.contentClearTitle,
+    content: L.contentClearConfirm,
+    cancelLabel: L.cancel,
+    okLabel: L.confirm
+  });
+}
+function notifyOption(value, label, current) {
+  return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
+function hotkeyLabel(definition, L) {
+  return definition.labelKey === "hotkeyJump" ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex)) : L[definition.labelKey];
+}
+function hotkeyRow(definition, settings, L) {
+  const raw = settings[definition.setting];
+  const binding = raw === "" ? L.hotkeyNoBinding : normalizeHotkey(raw) || definition.defaultBinding;
+  return '<div class="agent-tabs-settings__row" data-row="' + definition.setting + '"><span class="agent-tabs-settings__label">' + hotkeyLabel(definition, L) + '</span><span class="agent-tabs-settings__hotkey-control"><code class="agent-tabs-settings__hotkey" data-hotkey-value="' + definition.setting + '">' + binding + '</code><button class="b3-button b3-button--text" data-action="record-hotkey" data-hotkey-setting="' + definition.setting + '">' + L.hotkeyModify + "</button></span></div>";
+}
+function fillLabel(template, values) {
+  return String(template).replace(/\$\{(\w+)\}/g, (match, name) => Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
+}
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) {
+    return value + " B";
+  }
+  if (value < 1024 * 1024) {
+    return (value / 1024).toFixed(1) + " KB";
+  }
+  return (value / (1024 * 1024)).toFixed(1) + " MB";
+}
+function row(setting, label, control) {
+  return '<div class="agent-tabs-settings__row" data-row="' + setting + '"><span class="agent-tabs-settings__label">' + label + "</span>" + control + "</div>";
+}
+
 // src/index.js
-var PLUGIN_VERSION = true ? "0.4.2" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.5.0" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
+var PANEL_WAIT_MS = 8e3;
+var RECENT_CLOSED_LIMIT = 10;
 var AgentSessionTabs = class extends import_siyuan3.Plugin {
   async onload() {
     this.destroyed = false;
@@ -5209,14 +5833,26 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.ensureRetry = 0;
     this.lastObserveAt = 0;
     this.hotkeyHandler = null;
+    this.compositionStartHandler = null;
+    this.compositionEndHandler = null;
+    this.imeComposing = false;
     this.saveChain = Promise.resolve();
     this.pinLocks = /* @__PURE__ */ new Map();
     this.pickerOpen = false;
     this.findBar = null;
     this.managerPromise = null;
     this.lastManagerResult = null;
+    this.recentClosed = [];
+    this.panelWaitTimer = 0;
+    this.lastNotifyFallback = null;
     this.settings = Object.assign({}, DEFAULT_SETTINGS);
-    this.state = { pins: [], openTabs: [], activeTabId: "", initialized: false };
+    this.state = {
+      pins: [],
+      openTabs: [],
+      activeTabId: "",
+      initialized: false,
+      compatNotices: {}
+    };
     this.store = new SessionStore();
     this.requester = createRequester(import_siyuan3.fetchPost);
     this.repository = createSessionRepository(this.requester, () => this.isAlive());
@@ -5290,9 +5926,14 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.startObserver();
     this.ensureTabBar();
     this.bindHotkeys();
+    this.startPanelWait();
   }
   onunload() {
     this.destroyed = true;
+    if (this.panelWaitTimer) {
+      window.clearTimeout(this.panelWaitTimer);
+      this.panelWaitTimer = 0;
+    }
     if (this.ensureTimer) {
       window.clearTimeout(this.ensureTimer);
       this.ensureTimer = 0;
@@ -5381,6 +6022,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.state.openTabs = data.openTabs;
       this.state.activeTabId = data.activeTabId;
       this.state.initialized = data.initialized;
+      this.state.compatNotices = data.compatNotices && typeof data.compatNotices === "object" ? data.compatNotices : {};
       this.store.restoreUnread(data.unread);
     } catch (error) {
       this.store.saveError = "读取设置失败：" + String(error && error.message ? error.message : error);
@@ -5394,7 +6036,8 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       openTabs: this.state.openTabs,
       activeTabId: this.state.activeTabId,
       initialized: this.state.initialized,
-      unread: this.store.unreadSnapshot()
+      unread: this.store.unreadSnapshot(),
+      compatNotices: this.state.compatNotices || {}
     };
   }
   /**
@@ -5595,11 +6238,16 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.tabBar.destroy();
       this.tabBar = null;
     }
+    if (this.panelWaitTimer) {
+      window.clearTimeout(this.panelWaitTimer);
+      this.panelWaitTimer = 0;
+    }
     const bar = new TabBar(this.tabContext(panel));
     try {
       if (bar.mount()) {
         this.tabBar = bar;
         this.ensureRetry = 0;
+        this.maybeNotifyGuide();
       } else {
         bar.destroy();
         this.retryEnsure();
@@ -5614,6 +6262,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.ensureRetry += 1;
     if (this.ensureRetry > MAX_RETRY) {
       console.warn("[agent-tabs] tab bar mount retries exceeded:", this.ensureRetry);
+      this.showCompatibilityNotice("mount-failed");
       return;
     }
     window.setTimeout(() => {
@@ -5621,6 +6270,57 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
         this.ensureTabBar();
       }
     }, Math.min(400 * this.ensureRetry, 3e3));
+  }
+  /** 面板迟迟不出现时，等待超时后给出一次按思源版本去重的提示（M4）。 */
+  startPanelWait() {
+    if (this.panelWaitTimer || this.destroyed) {
+      return;
+    }
+    this.panelWaitTimer = window.setTimeout(() => {
+      this.panelWaitTimer = 0;
+      if (this.destroyed || this.tabBar || this.panelElement()) {
+        return;
+      }
+      this.showCompatibilityNotice("panel-missing");
+    }, PANEL_WAIT_MS);
+  }
+  /**
+   * 兼容性失配提示：每个思源版本只出现一次，非阻断，指向设置页的
+   * 「检查兼容性」与诊断复制入口。
+   */
+  showCompatibilityNotice(reason) {
+    if (this.destroyed) {
+      return false;
+    }
+    const version = this.kernelVersion() || "unknown";
+    this.state.compatNotices = this.state.compatNotices || {};
+    if (this.state.compatNotices[version]) {
+      return false;
+    }
+    this.state.compatNotices[version] = true;
+    this.queueSave(true);
+    const text = reason === "panel-missing" ? this.L.compatNoticePanelMissing : this.L.compatNoticeMount;
+    (0, import_siyuan3.showMessage)(text, 9e3, "error");
+    console.warn("[agent-tabs] compatibility notice:", reason, "SiYuan version:", version);
+    return true;
+  }
+  /** 首次挂载且窗口可见时，对尚未授权的默认系统通知方式给一次非模态引导（M1）。 */
+  maybeNotifyGuide() {
+    if (!this.isAlive() || this.settings.notifyGuideSeen || this.settings.completionNotify !== "system") {
+      return false;
+    }
+    if (systemNotifyPermission() !== "default") {
+      return false;
+    }
+    const panel = this.panelElement();
+    const visible = typeof document === "undefined" || !document.visibilityState || document.visibilityState === "visible";
+    if (!panel || panel.clientWidth === 0 || !visible) {
+      return false;
+    }
+    this.settings.notifyGuideSeen = true;
+    (0, import_siyuan3.showMessage)(this.L.notifyGuideOnce, 8e3);
+    this.queueSave(true);
+    return true;
   }
   tabContext(panel) {
     return {
@@ -5703,6 +6403,12 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
         if (shown) {
           continue;
         }
+        const permission = systemNotifyPermission();
+        const reason = permission === "unsupported" ? "unsupported" : permission === "denied" ? "denied" : permission === "default" ? "default" : "sendFailed";
+        this.lastNotifyFallback = { reason, at: Date.now() };
+        if (typeof this.warn === "function") {
+          this.warn("notify-fallback", "system notification fallback:", reason);
+        }
       }
       (0, import_siyuan3.showMessage)(text, 4e3);
     }
@@ -5739,16 +6445,37 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     }
   }
   /* ---------- 菜单 ---------- */
+  /** 当前显示的会话（只有在会话列表中且非空时才算）。 */
+  currentSessionId() {
+    const id = this.store.activeId;
+    return id && this.store.has(id) ? id : "";
+  }
+  /** 某动作当前生效的键位文本；总开关关闭返回空串。 */
+  shortcutFor(setting) {
+    if (!this.settings.hotkeys) {
+      return "";
+    }
+    const raw = this.settings[setting];
+    if (raw === "") {
+      return "";
+    }
+    const normalized = normalizeHotkey(raw);
+    if (normalized) {
+      return normalized;
+    }
+    const definition = HOTKEY_DEFINITIONS.find((item) => item.setting === setting);
+    return definition ? definition.defaultBinding : "";
+  }
+  withShortcut(label, setting) {
+    const binding = this.shortcutFor(setting);
+    return binding ? label + " (" + binding + ")" : label;
+  }
   openCompactMenu(anchor) {
     const L = this.L;
     if (!this.tabBar) {
       return;
     }
     const tabs = this.tabBar.computeTabs();
-    if (tabs.length === 0) {
-      (0, import_siyuan3.showMessage)(L.noOpenTabs, 3e3);
-      return;
-    }
     const menu = new import_siyuan3.Menu("agent-tabs-compact");
     for (const session of tabs) {
       const title = session.title || L.untitled;
@@ -5762,9 +6489,16 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       });
     }
     menu.addSeparator();
+    if (this.currentSessionId() && !this.isOpen(this.currentSessionId())) {
+      menu.addItem({
+        icon: "iconAdd",
+        label: L.joinCurrentMenu,
+        click: () => this.joinCurrentTab()
+      });
+    }
     menu.addItem({
       icon: "iconAdd",
-      label: L.newSession,
+      label: this.withShortcut(L.newSession, "hotkeyNewSession"),
       click: () => this.createSession()
     });
     menu.addItem({
@@ -5776,6 +6510,19 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       icon: "iconFolderClock",
       label: L.openInManager,
       click: () => this.openManager(this.store.activeId)
+    });
+    menu.addItem({
+      icon: "iconUndo",
+      label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+      disabled: !this.canUndoClose(),
+      click: () => {
+        this.undoClose();
+      }
+    });
+    menu.addItem({
+      icon: "iconInfo",
+      label: L.hotkeyHelp,
+      click: () => this.openHotkeyHelp()
     });
     menu.addItem({
       icon: "iconSettings",
@@ -5813,6 +6560,27 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       });
     }
     menu.addSeparator();
+    const currentId = this.currentSessionId();
+    menu.addItem({
+      icon: "iconAdd",
+      label: L.joinCurrentMenu,
+      disabled: !currentId || this.isOpen(currentId),
+      click: () => this.joinCurrentTab()
+    });
+    menu.addItem({
+      icon: "iconUndo",
+      label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+      disabled: !this.canUndoClose(),
+      click: () => {
+        this.undoClose();
+      }
+    });
+    menu.addItem({
+      icon: "iconInfo",
+      label: L.hotkeyHelp,
+      click: () => this.openHotkeyHelp()
+    });
+    menu.addSeparator();
     menu.addItem({
       icon: "iconFolderClock",
       label: L.openInManager,
@@ -5824,6 +6592,26 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       click: () => this.openSettings()
     });
     openMenuAt(menu, anchor);
+  }
+  /** 快捷键帮助浮层（O2）：列出当前键位、关闭状态与忽略规则。 */
+  openHotkeyHelp() {
+    const L = this.L;
+    const rows = HOTKEY_DEFINITIONS.map((definition) => {
+      const label = definition.labelKey === "hotkeyJump" ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex)) : L[definition.labelKey];
+      const binding = this.settings.hotkeys ? this.shortcutFor(definition.setting) || L.hotkeyNoBinding : L.hotkeyOff;
+      return "<tr><td>" + escapeHtml(label) + "</td><td><code>" + escapeHtml(binding) + "</code></td></tr>";
+    }).join("");
+    const disabled = this.settings.hotkeys ? "" : '<p class="agent-tabs__help-warn">' + escapeHtml(L.hotkeyHelpDisabled) + "</p>";
+    const html = '<div class="agent-tabs__help">' + disabled + '<table class="agent-tabs__help-table"><tbody>' + rows + '</tbody></table><p class="agent-tabs__help-note">' + escapeHtml(L.hotkeyHelpRules) + '</p><p class="agent-tabs__help-note">' + escapeHtml(L.hotkeyHelpRelation) + '</p><div class="agent-tabs__settings-actions"><button class="b3-button b3-button--cancel" data-action="hotkey-help-close">' + escapeHtml(L.hotkeyHelpClose) + "</button></div></div>";
+    const dialog = new import_siyuan3.Dialog({
+      title: L.hotkeyHelpTitle,
+      width: "560px",
+      content: html
+    });
+    const close = dialog.element.querySelector('[data-action="hotkey-help-close"]');
+    if (close) {
+      close.addEventListener("click", () => dialog.destroy());
+    }
   }
   openTabMenu(id, event) {
     if (!id || !this.tabBar) {
@@ -5838,7 +6626,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     const menu = new import_siyuan3.Menu("agent-tabs-item");
     menu.addItem({
       icon: pinned ? "iconUnpin" : "iconPin",
-      label: pinned ? L.unpin : L.pin,
+      label: this.withShortcut(pinned ? L.unpin : L.pin, "hotkeyPinCurrent"),
       click: () => void this.togglePin(id)
     });
     if (unread) {
@@ -5886,10 +6674,18 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     });
     menu.addItem({
       icon: "iconClose",
-      label: L.close,
+      label: this.withShortcut(L.close, "hotkeyCloseCurrent"),
       click: () => this.closeTabById(id)
     });
     menu.addSeparator();
+    menu.addItem({
+      icon: "iconUndo",
+      label: this.withShortcut(L.reopenClosed, "hotkeyReopenClosed"),
+      disabled: !this.canUndoClose(),
+      click: () => {
+        this.undoClose();
+      }
+    });
     menu.addItem({
       icon: "iconFolderClock",
       label: L.openInManager,
@@ -5904,11 +6700,9 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
   }
   /* ---------- 固定 ---------- */
   /**
-   * 固定切换是「原生置顶 + 插件固定」两个开关，必须原子。
-   *
-   * 0.2.x 先删本地固定再发请求，请求失败时本地已经丢了，页签高亮和实际状态就错开了。
-   * 现在的顺序是：先让原生成功，再动本地；失败就整体回滚并刷新核实。
-   * 同一会话的固定操作串行化，避免快速双击把两次操作叠成反向结果。
+   * 固定切换统一使用思源原生置顶状态为唯一事实来源（M5 实机复现裁决）。
+   * 固定与取消固定都调用原生 setPinned 并串行化；失败时本地不动并刷新核实。
+   * 0.5.0 之前的插件本地 pins 仅作为降级兼容镜像同步，不再独立决定页签的固定状态。
    */
   async togglePin(id) {
     if (!id) {
@@ -5929,22 +6723,20 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
   async runTogglePin(id) {
     const session = this.store.get(id);
     const nativePinned = !!(session && session.pinnedAt > 0);
-    const localPinned = this.isPinned(id);
-    if (localPinned || nativePinned) {
-      if (nativePinned) {
-        const response = await this.requester(API + "/setPinned", { id, pinned: false });
-        if (!response || !response.ok) {
-          (0, import_siyuan3.showMessage)(this.L.pinFailed, 4e3, "error");
-          void this.refreshNow();
-          return false;
-        }
-        if (session) {
-          session.pinnedAt = 0;
-        }
-      }
-      this.removePin(id);
-    } else {
+    const target = !nativePinned;
+    const response = await this.requester(API + "/setPinned", { id, pinned: target });
+    if (!response || !response.ok) {
+      (0, import_siyuan3.showMessage)(this.L.pinFailed, 4e3, "error");
+      void this.refreshNow();
+      return false;
+    }
+    if (session) {
+      session.pinnedAt = target ? Date.now() : 0;
+    }
+    if (target) {
       this.addPin(id);
+    } else {
+      this.removePin(id);
     }
     this.queueSave(true);
     if (this.tabBar) {
@@ -5954,8 +6746,96 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     return true;
   }
   /* ---------- 关闭 ---------- */
+  /* ---------- 关闭与撤销 ---------- */
+  /** 记录一次关闭操作的页签快照（含关闭前在 openTabs 中的原始下标）。 */
+  recordClosedBatch(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return;
+    }
+    const wanted = new Set(ids);
+    const items = [];
+    this.state.openTabs.forEach((id, index) => {
+      if (wanted.has(id)) {
+        items.push({ id, index });
+      }
+    });
+    if (items.length === 0) {
+      return;
+    }
+    if (!Array.isArray(this.recentClosed)) {
+      this.recentClosed = [];
+    }
+    this.recentClosed.push({ items, at: Date.now() });
+    while (this.recentClosed.length > RECENT_CLOSED_LIMIT) {
+      this.recentClosed.shift();
+    }
+  }
+  canUndoClose() {
+    return Array.isArray(this.recentClosed) && this.recentClosed.length > 0;
+  }
+  /**
+   * 撤销最近一次关闭：只恢复页签（按关闭前的相对位置），不切换会话、
+   * 不重新请求会话，也不新增重复页签。关闭左右/其他/全部是一整个撤销单元。
+   */
+  undoClose() {
+    if (!this.canUndoClose()) {
+      return false;
+    }
+    const batch = this.recentClosed.pop();
+    const items = (batch && Array.isArray(batch.items) ? batch.items : []).slice().sort((a, b) => a.index - b.index);
+    let restored = 0;
+    for (const item of items) {
+      if (!item || typeof item.id !== "string" || this.isOpen(item.id)) {
+        continue;
+      }
+      if (!this.store.has(item.id)) {
+        continue;
+      }
+      const index = Math.min(Math.max(Number(item.index) || 0, 0), this.state.openTabs.length);
+      this.state.openTabs.splice(index, 0, item.id);
+      restored += 1;
+    }
+    if (restored > 0) {
+      this.queueSave(true);
+      if (this.tabBar) {
+        this.tabBar.render(true);
+      }
+      (0, import_siyuan3.showMessage)(this.L.reopenedCount.replace("${count}", String(restored)), 2e3);
+      return true;
+    }
+    return false;
+  }
+  /**
+   * 把当前显示的会话重新加入标签栏（M3）：不改变当前会话，
+   * 若它已在标签栏则只校正激活页签，不产生重复页签。
+   */
+  joinCurrentTab() {
+    const id = this.store.activeId;
+    if (!id || !this.store.has(id)) {
+      return false;
+    }
+    const added = !this.isOpen(id);
+    if (added) {
+      this.openTab(id);
+    } else {
+      this.setActiveTab(id);
+    }
+    this.queueSave(true);
+    if (this.tabBar) {
+      this.tabBar.render(true);
+    }
+    if (added) {
+      (0, import_siyuan3.showMessage)(this.L.joinedCurrent, 2e3);
+    }
+    return added;
+  }
   closeTabById(id) {
+    if (!id || !this.isOpen(id)) {
+      return;
+    }
+    this.recordClosedBatch([id]);
     if (this.closeTab(id)) {
+      this.store.markRead(id);
       this.queueSave(true);
       if (this.tabBar) {
         this.tabBar.render(false);
@@ -5963,7 +6843,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     }
   }
   /**
-   * 批量关闭：合并成一次状态提交、一次保存、一次渲染。
+   * 批量关闭：合并成一次状态提交、一次保存、一次渲染，并作为一个撤销单元记录。
    */
   closeSiblings(id, mode) {
     if (!this.tabBar) {
@@ -5985,6 +6865,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (targets.length === 0) {
       return;
     }
+    this.recordClosedBatch(targets.map((session) => session.id));
     for (const session of targets) {
       this.closeTab(session.id);
     }
@@ -6247,44 +7128,118 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (!this.settings.hotkeys || this.hotkeyHandler) {
       return;
     }
+    if (!this.compositionStartHandler) {
+      this.compositionStartHandler = () => {
+        this.imeComposing = true;
+      };
+      this.compositionEndHandler = () => {
+        this.imeComposing = false;
+      };
+      window.addEventListener("compositionstart", this.compositionStartHandler, true);
+      window.addEventListener("compositionend", this.compositionEndHandler, true);
+    }
     this.hotkeyHandler = (event) => {
-      if (!event.ctrlKey || !event.altKey || event.shiftKey || event.metaKey) {
+      if (!this.settings.hotkeys || this.destroyed) {
         return;
+      }
+      if (this.imeComposing || event.isComposing || event.keyCode === 229 || event.key === "Process") {
+        return;
+      }
+      if (this.isEditableTarget(event.target) || this.isInsideDialog(event.target)) {
+        return;
+      }
+      if (typeof document !== "undefined") {
+        if (document.visibilityState && document.visibilityState !== "visible") {
+          return;
+        }
+        if (document.hidden) {
+          return;
+        }
       }
       const panel = this.panelElement();
       if (!panel || panel.clientWidth === 0 || !this.tabBar) {
         return;
       }
-      const key = event.key;
-      const code = event.code;
-      if (key === "ArrowLeft") {
+      if (this.settings.hotkeyScope === "panel") {
+        const active = typeof document !== "undefined" ? document.activeElement : null;
+        const targetInPanel = !!(event.target && typeof panel.contains === "function" && panel.contains(event.target));
+        const activeInPanel = !!(active && typeof panel.contains === "function" && panel.contains(active));
+        if (!targetInPanel && !activeInPanel) {
+          return;
+        }
+      }
+      if (!event.ctrlKey && !event.altKey && !event.metaKey && event.key === "?") {
         event.preventDefault();
-        this.step(-1);
+        this.openHotkeyHelp();
         return;
       }
-      if (key === "ArrowRight") {
-        event.preventDefault();
-        this.step(1);
-        return;
-      }
-      if (key === "t" || key === "T" || code === "KeyT") {
-        event.preventDefault();
-        this.createSession();
-        return;
-      }
-      const digitMatch = /^[1-9]$/.test(key) ? key : /^Digit([1-9])$/.test(code) ? code.slice(5) : "";
-      if (digitMatch) {
-        event.preventDefault();
-        this.jump(Number(digitMatch) - 1);
+      for (const definition of HOTKEY_DEFINITIONS) {
+        const binding = this.shortcutFor(definition.setting);
+        if (!binding) {
+          continue;
+        }
+        if (matchHotkey(event, binding)) {
+          event.preventDefault();
+          this.runHotkeyAction(definition.action);
+          return;
+        }
       }
     };
     window.addEventListener("keydown", this.hotkeyHandler, true);
+  }
+  isEditableTarget(target) {
+    if (!target || typeof target.closest !== "function") {
+      return false;
+    }
+    if (target.closest("input, textarea, select")) {
+      return true;
+    }
+    const editable = target.closest("[contenteditable]");
+    return !!(editable && editable.getAttribute("contenteditable") !== "false");
+  }
+  isInsideDialog(target) {
+    if (!target || typeof target.closest !== "function") {
+      return false;
+    }
+    return !!target.closest(".b3-dialog, .b3-dialog__container, [role='dialog'], dialog");
+  }
+  runHotkeyAction(action) {
+    if (action === "prev") {
+      this.step(-1);
+    } else if (action === "next") {
+      this.step(1);
+    } else if (action === "newSession") {
+      this.createSession();
+    } else if (action === "reopenClosed") {
+      this.undoClose();
+    } else if (action === "closeCurrent") {
+      const active = this.store.activeId;
+      if (active && this.isOpen(active)) {
+        this.closeTabById(active);
+      }
+    } else if (action === "pinCurrent") {
+      const current = this.currentSessionId();
+      if (current) {
+        void this.togglePin(current);
+      }
+    } else if (/^jump[1-9]$/.test(action)) {
+      this.jump(Number(action.slice(4)) - 1);
+    }
   }
   unbindHotkeys() {
     if (this.hotkeyHandler) {
       window.removeEventListener("keydown", this.hotkeyHandler, true);
       this.hotkeyHandler = null;
     }
+    if (this.compositionStartHandler) {
+      window.removeEventListener("compositionstart", this.compositionStartHandler, true);
+      this.compositionStartHandler = null;
+    }
+    if (this.compositionEndHandler) {
+      window.removeEventListener("compositionend", this.compositionEndHandler, true);
+      this.compositionEndHandler = null;
+    }
+    this.imeComposing = false;
   }
   step(delta) {
     if (!this.tabBar) {
@@ -6312,6 +7267,68 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     void this.switchTo(tabs[index].id);
   }
   /* ---------- 诊断 ---------- */
+  /**
+   * 兼容性结论（M4）：把面板不存在、选择器命中不足、标签栏未挂载、
+   * 会话接口异常分别归类，供诊断列表与问题反馈直接给出具体失败类型。
+   */
+  compatibilityDiagnosis() {
+    const panel = this.panelElement();
+    if (!panel) {
+      return { code: "panel-missing", labelKey: "diagCompatPanelMissing", level: "info" };
+    }
+    const header = panel.querySelector(HEADER_SELECTOR);
+    const titleEl = panel.querySelector(TITLE_SELECTOR);
+    const menuBtn = panel.querySelector(MENU_BTN_SELECTOR);
+    const newBtn = panel.querySelector(NEW_BTN_SELECTOR);
+    if (!header || !titleEl || !menuBtn || !newBtn) {
+      return { code: "selector-missing", labelKey: "diagCompatSelectorMissing", level: "fail" };
+    }
+    if (!this.tabBar) {
+      return { code: "tab-bar", labelKey: "diagCompatTabBar", level: "warn" };
+    }
+    const last = this.store.lastFetch;
+    if (last && last.at && (last.code !== 0 || last.status === "error")) {
+      return { code: "api-error", labelKey: "diagCompatApiError", level: "warn" };
+    }
+    return { code: "ok", labelKey: "diagCompatOk", level: "ok" };
+  }
+  addNotifyLines(add, L) {
+    const permission = systemNotifyPermission();
+    const permissionKey = permission === "granted" ? "diagNotifyGranted" : permission === "denied" ? "diagNotifyDenied" : permission === "default" ? "diagNotifyDefault" : "diagNotifyUnsupported";
+    add(
+      L.diagNotifyPermission,
+      L[permissionKey],
+      permission === "granted" ? "ok" : permission === "default" ? "info" : "warn"
+    );
+    const mode = COMPLETION_NOTIFY_MODES.includes(this.settings.completionNotify) ? this.settings.completionNotify : DEFAULT_SETTINGS.completionNotify;
+    let effectiveKey;
+    if (mode === "off") {
+      effectiveKey = "diagNotifyEffectiveOff";
+    } else if (mode === "toast") {
+      effectiveKey = "diagNotifyEffectiveToast";
+    } else if (permission === "granted") {
+      effectiveKey = "diagNotifyEffectiveSystem";
+    } else {
+      effectiveKey = "diagNotifyEffectiveFallback";
+    }
+    add(
+      L.diagNotifyEffective,
+      L[effectiveKey],
+      mode === "system" && permission !== "granted" ? "warn" : "ok"
+    );
+    const fallback = this.lastNotifyFallback;
+    if (fallback && fallback.reason) {
+      const fallbackKeys = {
+        unsupported: "diagNotifyFallbackUnsupported",
+        denied: "diagNotifyFallbackDenied",
+        default: "diagNotifyFallbackDefault",
+        sendFailed: "diagNotifyFallbackSendFailed"
+      };
+      add(L.diagNotifyFallback, L[fallbackKeys[fallback.reason]] || fallback.reason, "warn");
+    } else {
+      add(L.diagNotifyFallback, L.diagNotifyNoFallback, "ok");
+    }
+  }
   collectDiagnostics() {
     const L = this.L;
     const lines = [];
@@ -6324,8 +7341,11 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     };
     const panel = this.panelElement();
     add(L.diagPanel, panel ? L.diagYes : L.diagNo, panel ? "ok" : "info");
+    const compat = this.compatibilityDiagnosis();
+    add(L.diagCompat, L[compat.labelKey], compat.level);
     if (!panel) {
       this.addSyncLines(add, L);
+      this.addNotifyLines(add, L);
       return { lines, text: this.formatDiagnostics(lines) };
     }
     const header = panel.querySelector(".block__icons");
@@ -6386,6 +7406,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     } else {
       add(L.diagSaveError, L.diagNone, "ok");
     }
+    this.addNotifyLines(add, L);
     return { lines, text: this.formatDiagnostics(lines) };
   }
   /**
