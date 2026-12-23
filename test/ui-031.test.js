@@ -10,6 +10,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {installGlobals} from "./fixtures/context.js";
+import {makeEvent} from "./dom-stub.js";
 import {
     pickerDialogWidth,
     pickerItemHtml,
@@ -602,4 +603,96 @@ test("样式不可见但仍是 display:none 的按钮不会被判成布局就绪
     const result = await adapter.revealInManager("", {});
     assert.equal(result.fail, "no-layout", "显示着但尺寸为 0，才算真的布局没就绪");
     assert.equal(clicks, 0, "这种按钮一次都不能点");
+}));
+
+/* ---------- 原生重命名完成后立即刷新 ---------- */
+
+function makeRenameFixture(doc, hooks) {
+    const panel = doc.createElement("div");
+    panel.className = "sy__agentChat";
+    panel.__connected = true;
+    doc.body.appendChild(panel);
+
+    const popup = doc.createElement("div");
+    popup.className = "agent-session-popup";
+    popup.__connected = true;
+    doc.body.appendChild(popup);
+
+    const item = doc.createElement("div");
+    item.className = "b3-list-item";
+    item.setAttribute("data-id", "s1");
+    popup.appendChild(item);
+
+    const renameBtn = doc.createElement("span");
+    renameBtn.className = "b3-list-item__action";
+    renameBtn.setAttribute("aria-label", "重命名");
+    let input = null;
+    renameBtn.addEventListener("click", () => {
+        input = doc.createElement("input");
+        item.appendChild(input);
+    });
+    item.appendChild(renameBtn);
+    return {panel, popup, item, renameBtn, getInput: () => input};
+}
+
+test("原生重命名回车后通知上层刷新，不等下一轮轮询", withEnv(async () => {
+    const doc = globalThis.document;
+    const fixture = makeRenameFixture(doc);
+    const done = [];
+    const adapter = makeAdapter({
+        getPanel: () => fixture.panel,
+        onRenameDone: (id) => done.push(id),
+    });
+
+    const result = await adapter.nativeAction("s1", "rename");
+    assert.equal(result.ok, true);
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const input = fixture.getInput();
+    assert.ok(input, "点击重命名后原生输入框应出现并接管编辑");
+    assert.equal(doc.activeElement, input, "输入框应获得焦点，用户可直接输入");
+
+    input.dispatchEvent(makeEvent("keydown", {key: "Enter"}));
+    assert.equal(done.length, 0, "刚按下回车时先不刷新，等原生保存一拍");
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(done, ["s1"], "回车结束编辑后应主动通知上层刷新");
+}));
+
+test("原生重命名失焦也会通知且只通知一次", withEnv(async () => {
+    const doc = globalThis.document;
+    const fixture = makeRenameFixture(doc);
+    const done = [];
+    const adapter = makeAdapter({
+        getPanel: () => fixture.panel,
+        onRenameDone: (id) => done.push(id),
+    });
+
+    await adapter.nativeAction("s1", "rename");
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    const input = fixture.getInput();
+    assert.ok(input);
+
+    input.dispatchEvent(makeEvent("blur"));
+    input.dispatchEvent(makeEvent("change", {target: input}));
+    input.dispatchEvent(makeEvent("keydown", {key: "Enter"}));
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(done, ["s1"], "失焦、change、回车叠加只触发一次刷新");
+}));
+
+test("重命名结束前插件已卸载时不再通知", withEnv(async () => {
+    const doc = globalThis.document;
+    const fixture = makeRenameFixture(doc);
+    let alive = true;
+    const done = [];
+    const adapter = makeAdapter({
+        getPanel: () => fixture.panel,
+        alive: () => alive,
+        onRenameDone: (id) => done.push(id),
+    });
+
+    await adapter.nativeAction("s1", "rename");
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    fixture.getInput().dispatchEvent(makeEvent("keydown", {key: "Enter"}));
+    alive = false;
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(done, [], "卸载后回调不得再触发刷新");
 }));

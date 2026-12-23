@@ -124,6 +124,12 @@ export default class AgentSessionTabs extends Plugin {
             alive: () => this.isAlive(),
             getSessions: () => this.store.sessions,
             getTitle: () => this.kernelVersion(),
+            // 原生重命名输入框提交/取消后立即同步标题，不再等下一轮轮询。
+            onRenameDone: () => {
+                if (this.isAlive()) {
+                    void this.refreshNow();
+                }
+            },
         });
 
         this.coordinator = new SwitchCoordinator({

@@ -118,6 +118,7 @@ export function createAgentPanelAdapter(options) {
     const alive = typeof options.alive === "function" ? options.alive : () => true;
     const getSessions = options.getSessions || (() => []);
     const getTitle = options.getTitle || (() => "");
+    const onRenameDone = typeof options.onRenameDone === "function" ? options.onRenameDone : (() => {});
 
     let cachedInstance = null;
 
@@ -889,10 +890,32 @@ export function createAgentPanelAdapter(options) {
                         return;
                     }
                     const input = item.querySelector("input");
-                    if (input) {
-                        input.focus();
-                        input.select();
+                    if (!input) {
+                        return;
                     }
+                    // 重命名由原生输入框接管：用户回车或失焦即结束编辑。
+                    // 原生保存请求是异步的，稍等一拍再让上层刷新，别等下一轮轮询。
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) {
+                            return;
+                        }
+                        settled = true;
+                        window.setTimeout(() => {
+                            if (alive()) {
+                                onRenameDone(id);
+                            }
+                        }, 150);
+                    };
+                    input.addEventListener("keydown", (event) => {
+                        if (event && event.key === "Enter") {
+                            finish();
+                        }
+                    });
+                    input.addEventListener("blur", finish);
+                    input.addEventListener("change", finish);
+                    input.focus();
+                    input.select();
                 }, 40);
                 return {ok: true};
             }

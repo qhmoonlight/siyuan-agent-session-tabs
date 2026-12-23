@@ -4,7 +4,7 @@
  * 全部用假对象，不碰真实思源：面板是 stub，适配层是记录调用的桩，
  * 协调器用真的（它就是被测对象之一）。
  */
-import {createDocument, StubElement} from "../dom-stub.js";
+import {createDocument, StubElement, createEventClass} from "../dom-stub.js";
 import {TabBar} from "../../src/ui/tab-bar.js";
 import {SessionStore} from "../../src/state/store.js";
 import {SwitchCoordinator} from "../../src/native/switch-coordinator.js";
@@ -17,6 +17,7 @@ export function installGlobals() {
         document: globalThis.document,
         window: globalThis.window,
         Element: globalThis.Element,
+        MouseEvent: globalThis.MouseEvent,
         ResizeObserver: globalThis.ResizeObserver,
         CSS: globalThis.CSS,
         Highlight: globalThis.Highlight,
@@ -24,6 +25,7 @@ export function installGlobals() {
     globalThis.document = doc;
     globalThis.window = globalThis;
     globalThis.Element = StubElement;
+    globalThis.MouseEvent = createEventClass();
     // 真实思源里 .file-tree .block__icons 的图标默认 display:none，靠 :hover 才显示。
     // 适配层要按计算样式判断「是不是被样式隐藏」，stub 得能回答这个问题。
     // 默认返回 block，不设 style 的元素行为与加这个桩之前完全一致。
@@ -70,6 +72,7 @@ export function installGlobals() {
         globalThis.document = previous.document;
         globalThis.window = previous.window;
         globalThis.Element = previous.Element;
+        globalThis.MouseEvent = previous.MouseEvent;
         globalThis.ResizeObserver = previous.ResizeObserver;
         globalThis.CSS = previous.CSS;
         globalThis.Highlight = previous.Highlight;

@@ -1598,6 +1598,8 @@ function createAgentPanelAdapter(options) {
   const alive = typeof options.alive === "function" ? options.alive : () => true;
   const getSessions = options.getSessions || (() => []);
   const getTitle = options.getTitle || (() => "");
+  const onRenameDone = typeof options.onRenameDone === "function" ? options.onRenameDone : (() => {
+  });
   let cachedInstance = null;
   function panel() {
     const current = getPanel();
@@ -2162,10 +2164,30 @@ function createAgentPanelAdapter(options) {
             return;
           }
           const input = item.querySelector("input");
-          if (input) {
-            input.focus();
-            input.select();
+          if (!input) {
+            return;
           }
+          let settled = false;
+          const finish = () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            window.setTimeout(() => {
+              if (alive()) {
+                onRenameDone(id);
+              }
+            }, 150);
+          };
+          input.addEventListener("keydown", (event) => {
+            if (event && event.key === "Enter") {
+              finish();
+            }
+          });
+          input.addEventListener("blur", finish);
+          input.addEventListener("change", finish);
+          input.focus();
+          input.select();
         }, 40);
         return { ok: true };
       }
@@ -5982,7 +6004,13 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       clearWarn: (key) => this.clearWarn("adapter-" + key),
       alive: () => this.isAlive(),
       getSessions: () => this.store.sessions,
-      getTitle: () => this.kernelVersion()
+      getTitle: () => this.kernelVersion(),
+      // 原生重命名输入框提交/取消后立即同步标题，不再等下一轮轮询。
+      onRenameDone: () => {
+        if (this.isAlive()) {
+          void this.refreshNow();
+        }
+      }
     });
     this.coordinator = new SwitchCoordinator({
       adapter: this.adapter,
