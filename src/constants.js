@@ -65,6 +65,10 @@ export const VISIBLE_REFRESH_GAP = 2000;
 export const SWITCH_TIMEOUT = 8000;
 // 点击兜底后等待原生确认当前会话的窗口。点击事件发出 ≠ 会话已切换。
 export const SWITCH_CONFIRM_TIMEOUT = 1600;
+// 关闭页签后的短时核对：原生切换可能排队迟到，用短间隔快速发现原生落地，
+// 不再等 250/750/1500/3000ms 的固定阶梯；窗口结束后仍由常规轮询兜底。
+export const CLOSED_WATCH_INTERVAL = 50;
+export const CLOSED_WATCH_WINDOW = 5000;
 
 /* ---------- 存储 ---------- */
 
@@ -79,6 +83,9 @@ export const CONTENT_SCAN_LIMIT = 60;
 
 /** 会话完成提醒方式：系统通知（后台）/ 仅思源内提示 / 关闭。 */
 export const COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
+
+/** 正文搜索范围：text = 用户与助手正文；extended = 额外包含工具输出与附件名。 */
+export const SEARCH_SCOPES = ["text", "extended"];
 
 export const DEFAULT_SETTINGS = {
     pollInterval: 15,
@@ -104,6 +111,9 @@ export const DEFAULT_SETTINGS = {
     // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
     // 已有的旧索引仍会被读取，直到用户在设置里清除。
     persistContentIndex: false,
+    // 0.6.0：正文搜索范围。默认仍是用户与助手正文；扩展范围会额外读取
+    // 工具输出与附件名，切换时由设置页弹出二次确认。
+    searchScope: "text",
 };
 
 export const SETTINGS_LIMITS = {
@@ -130,6 +140,11 @@ export function normalizeContentScanLimit(value) {
         return DEFAULT_SETTINGS.contentScanLimit;
     }
     return number;
+}
+
+/** 把未知的搜索范围回退到默认的正文范围。 */
+export function normalizeSearchScope(value) {
+    return SEARCH_SCOPES.includes(value) ? value : DEFAULT_SETTINGS.searchScope;
 }
 
 /* ---------- 会话查找器 ---------- */

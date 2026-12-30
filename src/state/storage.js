@@ -14,6 +14,7 @@ import {
     SCHEMA_VERSION,
     STORAGE_NAME,
     normalizeContentScanLimit,
+    normalizeSearchScope,
 } from "../constants.js";
 import {
     HOTKEY_DEFINITIONS,
@@ -66,6 +67,9 @@ function sanitizeSettings(raw) {
     // 可能是 0、-1、3.5 或者超出范围。它们不会让插件崩，
     // 但会让正文搜索静默失效或者一次扫几千个会话，所以统一规整。
     settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
+    // 0.6.0：搜索范围。0.5.2 及更早的存储没有该字段，保留默认的正文范围；
+    // 未知值同样回退默认，避免升级后行为变化。
+    settings.searchScope = normalizeSearchScope(settings.searchScope);
     // 0.5.0：快捷键键位与作用域。旧版本没有这些字段时保留默认值；
     // 非法值回退默认，同一作用域内的重复键位回退冲突项默认键位，保证可保存的配置始终有效。
     settings.hotkeyScope = normalizeHotkeyScope(settings.hotkeyScope);

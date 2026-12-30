@@ -799,6 +799,7 @@
 
 .agent-tabs-picker__filters {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
 }
 
@@ -806,6 +807,17 @@
     background: var(--b3-theme-primary);
     border-color: var(--b3-theme-primary);
     color: #fff;
+}
+
+.agent-tabs-picker__selects {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.agent-tabs-picker__selects select {
+    flex: 1 1 140px;
+    min-width: 0;
 }
 
 .agent-tabs-picker__status {

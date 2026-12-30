@@ -23,6 +23,7 @@ import {
     POPUP_VIEWPORT_MARGIN,
     POPUP_WAIT_MS,
     MANAGER_OPEN_TIMEOUT,
+    SWITCH_TIMEOUT,
 } from "../constants.js";
 import {findById, sleep} from "../utils/dom.js";
 
@@ -967,6 +968,92 @@ export function createAgentPanelAdapter(options) {
         return true;
     }
 
+    /**
+     * 等待原生会话 id 变化，确认新会话视图已经真正建起来。
+     * 点击「新建会话」是同步返回，原生创建是异步的；不等它变完就清插件活动状态，
+     * 下一轮同步会从旧 sessionId 把已关闭的会话又认回来。
+     */
+    async function waitForSessionChange(instance, before) {
+        const deadline = Date.now() + SWITCH_TIMEOUT;
+        while (Date.now() < deadline) {
+            await sleep(50);
+            if (!alive()) {
+                return false;
+            }
+            const now = typeof instance.sessionId === "string" ? instance.sessionId : "";
+            if (now !== before) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 最后兜底：直接让原生清空当前会话视图。
+     * 只在 createSession 和「新建会话」按钮都失败/没生效时调用，确保已关闭会话的
+     * 正文、滚动区和输入区不会继续留在面板里。
+     */
+    function forceEmptyView(instance) {
+        if (!instance || typeof instance.handleCurrentSessionDeleted !== "function") {
+            return false;
+        }
+        try {
+            instance.handleCurrentSessionDeleted();
+            return true;
+        } catch (error) {
+            warn("empty-state", "清空当前会话视图失败：" +
+                String(error && error.message || error));
+            return false;
+        }
+    }
+
+    /**
+     * 让原生面板回到新会话空状态：旧会话内容、滚动区、输入区都由原生自己清掉。
+     *
+     * 优先调用原生实例的 createSession() 并等待它完成；拿不到实例时退回点击
+     * 「新建会话」按钮，再等 sessionId 变化确认新会话已经建立。
+     * 面板没开时没有可残留的内容，直接算成功。
+     */
+    async function openEmptyState() {
+        const current = panel();
+        if (!current) {
+            return true;
+        }
+        const instance = findInstance();
+        const before = instance && typeof instance.sessionId === "string" ? instance.sessionId : "";
+        if (instance && typeof instance.createSession === "function") {
+            let created = false;
+            try {
+                await instance.createSession();
+                created = true;
+            } catch (error) {
+                warn("empty-state", "创建新会话空状态失败，改用按钮兜底：" +
+                    String(error && error.message || error));
+            }
+            if (created) {
+                if (!alive()) {
+                    return false;
+                }
+                if (instance.sessionId !== before) {
+                    return true;
+                }
+                if (await waitForSessionChange(instance, before)) {
+                    return true;
+                }
+                return forceEmptyView(instance);
+            }
+        }
+        if (clickNewSession()) {
+            if (!instance) {
+                return true;
+            }
+            if (await waitForSessionChange(instance, before)) {
+                return true;
+            }
+        }
+        return forceEmptyView(instance);
+    }
+
     function resetCache() {
         cachedInstance = null;
     }
@@ -981,6 +1068,7 @@ export function createAgentPanelAdapter(options) {
         nativeAction,
         panelTitle,
         clickNewSession,
+        openEmptyState,
         findRenameButton,
         resetCache,
         getKernelVersion: getTitle,

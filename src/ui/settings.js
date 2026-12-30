@@ -14,6 +14,7 @@ import {
     DEFAULT_SETTINGS,
     SETTINGS_LIMITS,
     normalizeContentScanLimit,
+    normalizeSearchScope,
 } from "../constants.js";
 import {clamp} from "../utils/dom.js";
 import {
@@ -144,6 +145,7 @@ export function openSettingsDialog(plugin) {
 
     const diagBox = root.querySelector('[data-role="diag"]');
     const usageBox = root.querySelector('[data-role="content-usage"]');
+    const updatedBox = root.querySelector('[data-role="content-updated"]');
     const notifyHint = root.querySelector('[data-role="notify-hint"]');
     const notifyStatus = root.querySelector('[data-role="notify-status"]');
     const notifyEffective = root.querySelector('[data-role="notify-effective"]');
@@ -312,6 +314,17 @@ export function openSettingsDialog(plugin) {
                     count: usage.entries,
                     size: formatBytes(usage.totalBytes),
                     bytes: usage.totalBytes,
+                });
+            }
+        }
+        if (updatedBox) {
+            if (!stats || !stats.available) {
+                updatedBox.textContent = L.contentIndexUpdatedFailed;
+            } else if (!stats.lastWriteAt) {
+                updatedBox.textContent = L.contentIndexUpdatedNone;
+            } else {
+                updatedBox.textContent = fillLabel(L.contentIndexUpdatedValue, {
+                    time: formatTime(stats.lastWriteAt),
                 });
             }
         }
@@ -504,6 +517,34 @@ export function openSettingsDialog(plugin) {
             }
             return;
         }
+        if (key === "searchScope") {
+            const next = normalizeSearchScope(target.value);
+            if (next === "extended" && settings.searchScope !== "extended") {
+                // 扩展范围会读取工具输出和附件文件名，可能落盘的内容比默认范围多：
+                // 未确认前不生效，选择框回到原值。
+                const confirmed = await confirmDialog({
+                    title: L.contentIndexScopeConfirmTitle,
+                    content: L.contentIndexScopeConfirm,
+                    cancelLabel: L.cancel,
+                    okLabel: L.contentIndexScopeConfirmOk,
+                });
+                if (!confirmed) {
+                    target.value = settings.searchScope;
+                    return;
+                }
+            }
+            const changed = settings.searchScope !== next;
+            settings.searchScope = next;
+            target.value = next;
+            if (changed) {
+                if (plugin.contentIndex && typeof plugin.contentIndex.resetScope === "function") {
+                    await plugin.contentIndex.resetScope();
+                }
+                await renderUsage();
+            }
+            plugin.queueSave(true);
+            return;
+        }
         if (key === "completionNotify") {
             const value = target.value;
             settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value)
@@ -623,6 +664,12 @@ function buildSettingsContent(settings, L, prefix) {
             ' type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '"' +
             ' max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1"' +
             ' value="' + settings.contentScanLimit + '">') +
+        row("searchScope", L.contentIndexScope,
+            '<select class="b3-select fn__flex-center" data-setting="searchScope">' +
+            scopeOption("text", L.contentIndexScopeText, settings.searchScope) +
+            scopeOption("extended", L.contentIndexScopeExtended, settings.searchScope) +
+            "</select>") +
+        '<div class="agent-tabs-settings__hint" data-role="scope-hint">' + L.contentIndexScopeHint + "</div>" +
         row("persistContentIndex", L.persistContentIndex,
             '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex"' +
             ' type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">") +
@@ -630,6 +677,9 @@ function buildSettingsContent(settings, L, prefix) {
         row("contentIndexUsage", L.contentIndexUsage,
             '<span class="agent-tabs-settings__usage" data-role="content-usage">' +
             L.contentIndexUsageLoading + "</span>") +
+        row("contentIndexUpdated", L.contentIndexUpdated,
+            '<span class="agent-tabs-settings__usage" data-role="content-updated">' +
+            L.contentIndexUpdatedLoading + "</span>") +
         "</div>" +
         '<div class="agent-tabs-settings__actions">' +
         '<button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + "</button>" +
@@ -734,6 +784,10 @@ function notifyOption(value, label, current) {
     return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
 }
 
+function scopeOption(value, label, current) {
+    return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
+
 function hotkeyLabel(definition, L) {
     return definition.labelKey === "hotkeyJump"
         ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex))
@@ -758,6 +812,18 @@ function hotkeyRow(definition, settings, L) {
 function fillLabel(template, values) {
     return String(template).replace(/\$\{(\w+)\}/g, (match, name) =>
         Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
+}
+
+/** 时间戳转成稳定的本地时间文本；无效时间原样返回。 */
+function formatTime(timestamp) {
+    const value = Number(timestamp);
+    const date = new Date(value);
+    if (!Number.isFinite(value) || Number.isNaN(date.getTime())) {
+        return String(timestamp);
+    }
+    const pad = (number) => String(number).padStart(2, "0");
+    return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+        " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
 /** 字节数转成便于阅读的大小。 */

@@ -1,4 +1,4 @@
-/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.5.2 */
+/* 本文件由 scripts/build.mjs 从 src/ 构建生成，请勿直接编辑。版本 0.6.0 */
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
@@ -274,9 +274,12 @@ var BACKGROUND_POLL_INTERVAL = 30;
 var BACKGROUND_BACKOFF_STEPS = [60, 120, 240];
 var SWITCH_TIMEOUT = 8e3;
 var SWITCH_CONFIRM_TIMEOUT = 1600;
+var CLOSED_WATCH_INTERVAL = 50;
+var CLOSED_WATCH_WINDOW = 5e3;
 var SCHEMA_VERSION = 2;
 var CONTENT_SCAN_LIMIT = 60;
 var COMPLETION_NOTIFY_MODES = ["system", "toast", "off"];
+var SEARCH_SCOPES = ["text", "extended"];
 var DEFAULT_SETTINGS = {
   pollInterval: 15,
   hotkeys: true,
@@ -300,7 +303,10 @@ var DEFAULT_SETTINGS = {
   // 正文以明文 JSON 存在 data/storage/petal 下，会进思源备份与云同步。
   // 关掉只影响"下次还读不读得到"，不影响本次搜索：正文照样在内存里搜。
   // 已有的旧索引仍会被读取，直到用户在设置里清除。
-  persistContentIndex: false
+  persistContentIndex: false,
+  // 0.6.0：正文搜索范围。默认仍是用户与助手正文；扩展范围会额外读取
+  // 工具输出与附件名，切换时由设置页弹出二次确认。
+  searchScope: "text"
 };
 var SETTINGS_LIMITS = {
   pollInterval: [5, 60],
@@ -318,6 +324,9 @@ function normalizeContentScanLimit(value) {
     return DEFAULT_SETTINGS.contentScanLimit;
   }
   return number;
+}
+function normalizeSearchScope(value) {
+  return SEARCH_SCOPES.includes(value) ? value : DEFAULT_SETTINGS.searchScope;
 }
 var PICKER_RENDER_LIMIT = 100;
 var PICKER_DEBOUNCE = 120;
@@ -627,7 +636,65 @@ function segmentsFromHistory(history) {
   }
   return segments;
 }
-function extractSegments(payload) {
+function attachmentNamesFromHtml(html) {
+  const names = [];
+  const pattern = /(?:src|href|data-href)\s*=\s*["']([^"']+)["']/gi;
+  let match;
+  while ((match = pattern.exec(html)) !== null) {
+    const value = String(match[1] || "").replace(/&amp;/g, "&");
+    const marker = "assets/";
+    const at = value.lastIndexOf(marker);
+    if (at < 0) {
+      continue;
+    }
+    let name = value.slice(at + marker.length).split(/[?#]/)[0];
+    try {
+      name = decodeURIComponent(name);
+    } catch (error) {
+    }
+    name = name.trim();
+    if (name) {
+      names.push(name);
+    }
+  }
+  return names;
+}
+function extendedSegmentsFromEntries(entries) {
+  const segments = [];
+  const seenAssets = /* @__PURE__ */ new Set();
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+    const type = typeof entry.type === "string" ? entry.type : "";
+    const toolCalls = Array.isArray(entry.toolCalls) ? entry.toolCalls : [];
+    for (const call of toolCalls) {
+      if (!call || typeof call !== "object" || typeof call.result !== "string") {
+        continue;
+      }
+      const text = normalizeText(call.result);
+      if (text) {
+        segments.push({ role: "assistant", text });
+      }
+    }
+    if (typeof entry.blockHTML !== "string") {
+      continue;
+    }
+    const names = [];
+    for (const name of attachmentNamesFromHtml(entry.blockHTML)) {
+      if (seenAssets.has(name)) {
+        continue;
+      }
+      seenAssets.add(name);
+      names.push(name);
+    }
+    if (names.length > 0) {
+      segments.push({ role: type === "user" ? "user" : "assistant", text: names.join(" ") });
+    }
+  }
+  return segments;
+}
+function extractSegments(payload, scope = "text") {
   const data = payload && typeof payload === "object" ? payload : {};
   const entries = Array.isArray(data.entries) ? data.entries : [];
   const messages = Array.isArray(data.messages) ? data.messages : [];
@@ -638,6 +705,9 @@ function extractSegments(payload) {
     const result = segmentsFromEntries(entries);
     segments = result.segments;
     unknowns = result.unknown;
+    if (scope === "extended") {
+      segments = segments.concat(extendedSegmentsFromEntries(entries));
+    }
   } else if (history.length > 0) {
     segments = segmentsFromHistory(history);
   } else if (messages.length > 0) {
@@ -652,7 +722,7 @@ function extractSegments(payload) {
     unknowns
   };
 }
-function createContentRepository(request, isAlive) {
+function createContentRepository(request, isAlive, scopeSource = () => "text") {
   return {
     /**
      * 读一个会话的正文。
@@ -660,7 +730,7 @@ function createContentRepository(request, isAlive) {
      * 返回 {ok: true, segments, revision, updatedAt} 或 {ok: false, code, msg}。
      * 不改任何状态：缓存、去重、失效判断都在 content-index 里。
      */
-    async fetch(id) {
+    async fetch(id, scope) {
       if (typeof id !== "string" || !id) {
         return { ok: false, code: 400, msg: "invalid id" };
       }
@@ -671,7 +741,8 @@ function createContentRepository(request, isAlive) {
       if (!result || result.ok !== true) {
         return { ok: false, code: result && result.code || -1, msg: result && result.msg || "" };
       }
-      const extracted = extractSegments(result.data);
+      const activeScope = scope !== void 0 ? scope : typeof scopeSource === "function" ? scopeSource() : "text";
+      const extracted = extractSegments(result.data, activeScope === "extended" ? "extended" : "text");
       return Object.assign({ ok: true }, extracted);
     }
   };
@@ -803,6 +874,7 @@ function createContentIndex(options) {
   const warn = typeof options.warn === "function" ? options.warn : () => {
   };
   const scanLimitSource = typeof options.scanLimit === "function" ? options.scanLimit : () => options.scanLimit === void 0 ? CONTENT_SCAN_LIMIT : options.scanLimit;
+  const scopeSource = typeof options.scopeSource === "function" ? options.scopeSource : () => "text";
   const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : CONTENT_CONCURRENCY;
   const batch = Number(options.batch) > 0 ? Number(options.batch) : CONTENT_BATCH;
   const saveDelay = Number(options.saveDelay) >= 0 ? Number(options.saveDelay) : CONTENT_SAVE_DELAY;
@@ -815,6 +887,10 @@ function createContentIndex(options) {
   function currentScanLimit() {
     return normalizeContentScanLimit(scanLimitSource());
   }
+  function currentScope() {
+    return scopeSource() === "extended" ? "extended" : "text";
+  }
+  let generation = 0;
   const cache = /* @__PURE__ */ new Map();
   const inflight = /* @__PURE__ */ new Map();
   let cachedChars = 0;
@@ -838,6 +914,7 @@ function createContentIndex(options) {
       dirty.clear();
       return;
     }
+    const currentGeneration = generation;
     const ids = Array.from(dirty);
     dirty.clear();
     for (const id of ids) {
@@ -845,7 +922,7 @@ function createContentIndex(options) {
       if (!entry) {
         continue;
       }
-      if (!persisting()) {
+      if (!persisting() || generation !== currentGeneration || entry.scope !== currentScope()) {
         return;
       }
       try {
@@ -853,7 +930,8 @@ function createContentIndex(options) {
           id,
           updatedAt: entry.updatedAt,
           revision: entry.loadedRevision,
-          segments: entry.segments
+          segments: entry.segments,
+          scope: entry.scope
         });
       } catch (error) {
         warn("content-index-save", "正文索引写盘失败：" + String(error && error.message || error).slice(0, 120));
@@ -888,51 +966,55 @@ function createContentIndex(options) {
     cachedChars += entry.chars;
     evict();
   }
-  async function loadFromDisk(id, updatedAt) {
+  async function loadFromDisk(id, updatedAt, scope, expectedGeneration) {
     if (!readable()) {
       return null;
     }
     let record = null;
     try {
-      record = await storage.getEntry(id);
+      record = await storage.getEntry(id, scope);
     } catch (error) {
       warn("content-index-load", "正文索引读盘失败：" + String(error && error.message || error).slice(0, 120));
       return null;
     }
-    if (!record) {
-      return null;
-    }
-    if (disposed || !isAlive()) {
+    if (!record || disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
       return null;
     }
     put(id, {
       updatedAt: record.updatedAt || updatedAt || 0,
       loadedRevision: record.revision || 0,
       segments: record.segments,
-      chars: record.chars || 0
+      chars: record.chars || 0,
+      scope
     });
     return record;
   }
-  async function load(id, updatedAt) {
-    if (disposed || !isAlive()) {
+  async function load(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+    if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
       return { ok: false, code: -1, aborted: true };
     }
     const hit = cache.get(id);
     if (hit) {
-      hit.lastUsed = Date.now();
-      if (!updatedAt || hit.updatedAt === updatedAt) {
-        return { ok: true, segments: hit.segments, stale: false };
+      if (hit.scope !== scope) {
+        cachedChars -= hit.chars;
+        cache.delete(id);
+      } else {
+        hit.lastUsed = Date.now();
+        if (!updatedAt || hit.updatedAt === updatedAt) {
+          return { ok: true, segments: hit.segments, stale: false };
+        }
+        return { ok: true, segments: hit.segments, stale: true };
       }
-      return { ok: true, segments: hit.segments, stale: true };
     }
-    const pending = inflight.get(id);
+    const key = expectedGeneration + "\0" + scope + "\0" + id;
+    const pending = inflight.get(key);
     if (pending) {
       return pending;
     }
     let wantRefresh = false;
     const promise = (async () => {
-      const fromDisk = await loadFromDisk(id, updatedAt);
-      if (disposed || !isAlive()) {
+      const fromDisk = await loadFromDisk(id, updatedAt, scope, expectedGeneration);
+      if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
         return { ok: false, code: -1, aborted: true };
       }
       if (fromDisk) {
@@ -943,22 +1025,24 @@ function createContentIndex(options) {
         wantRefresh = true;
         return { ok: true, segments: fromDisk.segments, stale: true };
       }
-      const result = await fetchAndCache(id, updatedAt);
+      const result = await fetchAndCache(id, updatedAt, scope, expectedGeneration);
       return result;
     })();
-    inflight.set(id, promise);
+    inflight.set(key, promise);
     try {
       return await promise;
     } finally {
-      inflight.delete(id);
-      if (wantRefresh && !disposed && isAlive()) {
-        void refreshFromRepository(id, updatedAt);
+      if (inflight.get(key) === promise) {
+        inflight.delete(key);
+      }
+      if (wantRefresh && !disposed && isAlive() && expectedGeneration === generation && scope === currentScope()) {
+        void refreshFromRepository(id, updatedAt, scope, expectedGeneration);
       }
     }
   }
-  async function fetchAndCache(id, updatedAt) {
-    const result = await repository.fetch(id);
-    if (disposed || !isAlive()) {
+  async function fetchAndCache(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+    const result = await repository.fetch(id, scope);
+    if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
       return { ok: false, code: -1, aborted: true };
     }
     if (!result || result.ok !== true) {
@@ -971,22 +1055,29 @@ function createContentIndex(options) {
       updatedAt: result.updatedAt || updatedAt || 0,
       loadedRevision: result.revision || 0,
       segments: result.segments,
-      chars: charCount(result.segments)
+      chars: charCount(result.segments),
+      scope
     });
     dirty.add(id);
     scheduleSave();
     return { ok: true, segments: result.segments, stale: false };
   }
-  async function refreshFromRepository(id, updatedAt) {
-    if (disposed || !isAlive() || inflight.has(id)) {
+  async function refreshFromRepository(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+    if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
       return;
     }
-    const promise = fetchAndCache(id, updatedAt).catch(() => null);
-    inflight.set(id, promise);
+    const key = expectedGeneration + "\0" + scope + "\0" + id;
+    if (inflight.has(key)) {
+      return;
+    }
+    const promise = fetchAndCache(id, updatedAt, scope, expectedGeneration).catch(() => null);
+    inflight.set(key, promise);
     try {
       await promise;
     } finally {
-      inflight.delete(id);
+      if (inflight.get(key) === promise) {
+        inflight.delete(key);
+      }
     }
   }
   function reconcile(sessions, complete) {
@@ -1045,24 +1136,26 @@ function createContentIndex(options) {
     };
     const isCurrent = typeof params.isCurrent === "function" ? params.isCurrent : () => true;
     const scanLimit = currentScanLimit();
+    const scope = currentScope();
+    const expectedGeneration = generation;
     const limited = candidates.length > scanLimit;
     const targets = limited ? candidates.slice(0, scanLimit) : candidates;
     const progress = { scanned: 0, total: targets.length, failed: 0, stale: 0, limited, limit: scanLimit, skipped: candidates.length - targets.length };
     const results = [];
     let index = 0;
     while (index < targets.length) {
-      if (disposed || !isAlive() || !isCurrent()) {
+      if (disposed || !isAlive() || !isCurrent() || expectedGeneration !== generation || scope !== currentScope()) {
         break;
       }
       const batchItems = targets.slice(index, index + batch);
       index += batchItems.length;
       for (let start = 0; start < batchItems.length; start += concurrency) {
-        if (disposed || !isAlive() || !isCurrent()) {
+        if (disposed || !isAlive() || !isCurrent() || expectedGeneration !== generation || scope !== currentScope()) {
           break;
         }
         const slice = batchItems.slice(start, start + concurrency);
         const settled = await Promise.all(slice.map(async (candidate) => {
-          const loaded = await load(candidate.id, candidate.updatedAt);
+          const loaded = await load(candidate.id, candidate.updatedAt, scope, expectedGeneration);
           return { candidate, loaded };
         }));
         for (const { candidate, loaded } of settled) {
@@ -1093,6 +1186,29 @@ function createContentIndex(options) {
     }
     return { results: sortResults(results), progress };
   }
+  async function resetScope() {
+    if (disposed) {
+      return false;
+    }
+    generation++;
+    if (saveTimer) {
+      window.clearTimeout(saveTimer);
+      saveTimer = 0;
+    }
+    dirty.clear();
+    cache.clear();
+    cachedChars = 0;
+    inflight.clear();
+    if (!storage) {
+      return true;
+    }
+    try {
+      return await storage.clear();
+    } catch (error) {
+      warn("content-index-reset", "清理旧搜索范围的正文索引失败：" + String(error && error.message || error).slice(0, 120));
+      return false;
+    }
+  }
   function dispose() {
     if (saveTimer) {
       window.clearTimeout(saveTimer);
@@ -1108,6 +1224,7 @@ function createContentIndex(options) {
   return {
     search,
     reconcile,
+    resetScope,
     dispose,
     /** 立刻把待写的正文落盘。测试与「立即保存」用。 */
     flush: () => flushSaves(),
@@ -1129,19 +1246,19 @@ function createContentIndex(options) {
      */
     diskStats: async () => {
       if (!storage) {
-        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0 };
+        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0, lastWriteAt: 0 };
       }
       try {
         const stats = await storage.diskStats();
         return Object.assign({ available: true }, stats);
       } catch (error) {
         warn("content-index-stats", "读取正文索引占用失败：" + String(error && error.message || error).slice(0, 120));
-        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0 };
+        return { available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0, lastWriteAt: 0 };
       }
     },
     /** 测试与诊断用：当前缓存了哪些会话。 */
     keys: () => Array.from(cache.keys()),
-    stats: () => ({ sessions: cache.size, chars: cachedChars, inflight: inflight.size, disposed })
+    stats: () => ({ sessions: cache.size, chars: cachedChars, inflight: inflight.size, disposed, scope: currentScope() })
   };
 }
 
@@ -1219,7 +1336,7 @@ function textChars(segments) {
   return total;
 }
 function parseManifest(raw) {
-  const empty = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
+  const empty = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0 };
   if (!isPlainObject(raw)) {
     return empty;
   }
@@ -1247,6 +1364,8 @@ function parseManifest(raw) {
       chars: Number.isFinite(charCount2) && charCount2 > 0 ? charCount2 : 0,
       segments: Number(item.segments) || 0,
       lastUsed: Number(item.lastUsed) || 0,
+      // 0.5.x 的清单没有 scope，按默认的正文范围处理；扩展范围条目不能复用。
+      scope: item.scope === "extended" ? "extended" : "text",
       // 0.4.0 写出的清单没有 bytes，先记 0，第一次读占用时再补算。
       bytes: Number.isFinite(byteCount) && byteCount > 0 ? byteCount : 0
     };
@@ -1254,7 +1373,14 @@ function parseManifest(raw) {
     bytes += entry.bytes;
     entries.push(entry);
   }
-  return { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars, bytes };
+  return {
+    schemaVersion: 1,
+    parserVersion: CONTENT_PARSER_VERSION,
+    entries,
+    chars,
+    bytes,
+    lastWriteAt: Number(raw.lastWriteAt) || 0
+  };
 }
 function createContentIndexStorage(options) {
   const plugin = options.plugin;
@@ -1263,7 +1389,7 @@ function createContentIndexStorage(options) {
   };
   const budgetChars = Number(options.budgetChars) > 0 ? Number(options.budgetChars) : 0;
   const budgetEntries = Number(options.budgetEntries) > 0 ? Number(options.budgetEntries) : 0;
-  let manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
+  let manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0 };
   let manifestLoaded = false;
   const writeChain = /* @__PURE__ */ new Map();
   let disposed = false;
@@ -1276,7 +1402,7 @@ function createContentIndexStorage(options) {
       const raw = await plugin.loadData(CONTENT_MANIFEST_NAME);
       manifest = parseManifest(raw);
     } catch (error) {
-      manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
+      manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0 };
     }
     return manifest;
   }
@@ -1315,16 +1441,20 @@ function createContentIndexStorage(options) {
     }
   }
   async function writeManifest() {
+    const previousWriteAt = manifest.lastWriteAt || 0;
+    manifest.lastWriteAt = Date.now();
     try {
       await plugin.saveData(CONTENT_MANIFEST_NAME, {
         schemaVersion: 1,
         parserVersion: CONTENT_PARSER_VERSION,
         chars: manifest.chars,
         bytes: manifest.bytes,
-        entries: manifest.entries
+        entries: manifest.entries,
+        lastWriteAt: manifest.lastWriteAt
       });
       return true;
     } catch (error) {
+      manifest.lastWriteAt = previousWriteAt;
       warn("content-index-write", "写入正文索引清单失败：" + String(error && error.message || error).slice(0, 120));
       return false;
     }
@@ -1334,13 +1464,14 @@ function createContentIndexStorage(options) {
       void writeManifest();
     }
   }
-  async function getEntry(id) {
+  async function getEntry(id, scope = "text") {
     if (disposed || !isAlive() || !id) {
       return null;
     }
+    const normalizedScope = scope === "extended" ? "extended" : "text";
     const loaded = await readManifest();
     const meta = loaded.entries.find((item) => item.id === id);
-    if (!meta) {
+    if (!meta || (meta.scope || "text") !== normalizedScope) {
       return null;
     }
     let raw = null;
@@ -1352,6 +1483,9 @@ function createContentIndexStorage(options) {
     }
     if (!isPlainObject(raw) || raw.parserVersion !== CONTENT_PARSER_VERSION) {
       discard(id);
+      return null;
+    }
+    if ((raw.scope === "extended" ? "extended" : "text") !== normalizedScope) {
       return null;
     }
     const segments = sanitizeSegments(raw.segments);
@@ -1383,10 +1517,12 @@ function createContentIndexStorage(options) {
         return false;
       }
       const chars = textChars(segments);
+      const scope = entry.scope === "extended" ? "extended" : "text";
       const record = {
         schemaVersion: 1,
         parserVersion: CONTENT_PARSER_VERSION,
         id,
+        scope,
         updatedAt: Number(entry.updatedAt) || 0,
         revision: Number(entry.revision) || 0,
         chars,
@@ -1413,6 +1549,7 @@ function createContentIndexStorage(options) {
         chars,
         segments: segments.length,
         lastUsed: Date.now(),
+        scope,
         bytes
       });
       loaded.chars += chars;
@@ -1448,6 +1585,10 @@ function createContentIndexStorage(options) {
     if (disposed) {
       return true;
     }
+    try {
+      await Promise.all(Array.from(writeChain.values()));
+    } catch (error) {
+    }
     const loaded = await readManifest();
     const ids = loaded.entries.map((item) => item.id);
     for (const id of ids) {
@@ -1456,7 +1597,7 @@ function createContentIndexStorage(options) {
       } catch (error) {
       }
     }
-    manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0 };
+    manifest = { schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0 };
     try {
       await plugin.removeData(CONTENT_MANIFEST_NAME);
     } catch (error) {
@@ -1494,14 +1635,16 @@ function createContentIndexStorage(options) {
       parserVersion: CONTENT_PARSER_VERSION,
       chars: loaded.chars,
       bytes: loaded.bytes,
-      entries: loaded.entries
+      entries: loaded.entries,
+      lastWriteAt: loaded.lastWriteAt || 0
     }));
     return {
       entries: loaded.entries.length,
       chars: loaded.chars,
       bytes: loaded.bytes,
       totalBytes: loaded.bytes + manifestBytes,
-      loaded: manifestLoaded
+      loaded: manifestLoaded,
+      lastWriteAt: loaded.lastWriteAt || 0
     };
   }
   function dispose() {
@@ -1517,7 +1660,7 @@ function createContentIndexStorage(options) {
     diskStats,
     dispose,
     /** 测试与诊断用。 */
-    stats: () => ({ entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded })
+    stats: () => ({ entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded, lastWriteAt: manifest.lastWriteAt || 0 })
   };
 }
 
@@ -2229,6 +2372,70 @@ function createAgentPanelAdapter(options) {
     button.click();
     return true;
   }
+  async function waitForSessionChange(instance, before) {
+    const deadline = Date.now() + SWITCH_TIMEOUT;
+    while (Date.now() < deadline) {
+      await sleep(50);
+      if (!alive()) {
+        return false;
+      }
+      const now = typeof instance.sessionId === "string" ? instance.sessionId : "";
+      if (now !== before) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function forceEmptyView(instance) {
+    if (!instance || typeof instance.handleCurrentSessionDeleted !== "function") {
+      return false;
+    }
+    try {
+      instance.handleCurrentSessionDeleted();
+      return true;
+    } catch (error) {
+      warn("empty-state", "清空当前会话视图失败：" + String(error && error.message || error));
+      return false;
+    }
+  }
+  async function openEmptyState() {
+    const current = panel();
+    if (!current) {
+      return true;
+    }
+    const instance = findInstance();
+    const before = instance && typeof instance.sessionId === "string" ? instance.sessionId : "";
+    if (instance && typeof instance.createSession === "function") {
+      let created = false;
+      try {
+        await instance.createSession();
+        created = true;
+      } catch (error) {
+        warn("empty-state", "创建新会话空状态失败，改用按钮兜底：" + String(error && error.message || error));
+      }
+      if (created) {
+        if (!alive()) {
+          return false;
+        }
+        if (instance.sessionId !== before) {
+          return true;
+        }
+        if (await waitForSessionChange(instance, before)) {
+          return true;
+        }
+        return forceEmptyView(instance);
+      }
+    }
+    if (clickNewSession()) {
+      if (!instance) {
+        return true;
+      }
+      if (await waitForSessionChange(instance, before)) {
+        return true;
+      }
+    }
+    return forceEmptyView(instance);
+  }
   function resetCache() {
     cachedInstance = null;
   }
@@ -2242,6 +2449,7 @@ function createAgentPanelAdapter(options) {
     nativeAction,
     panelTitle,
     clickNewSession,
+    openEmptyState,
     findRenameButton,
     resetCache,
     getKernelVersion: getTitle
@@ -2266,7 +2474,7 @@ var SwitchCoordinator = class {
     });
     this.token = 0;
     this.current = null;
-    this.chain = Promise.resolve();
+    this.clickChain = Promise.resolve();
     this.busy = false;
   }
   isCurrent(request) {
@@ -2288,12 +2496,7 @@ var SwitchCoordinator = class {
     this.current = request;
     this.store.requestSwitch(id);
     this.onPendingChange(id);
-    const previous = this.chain;
-    const task = (async () => {
-      try {
-        await previous;
-      } catch (error) {
-      }
+    return (async () => {
       if (!this.isCurrent(request)) {
         return false;
       }
@@ -2306,8 +2509,6 @@ var SwitchCoordinator = class {
         }
       }
     })();
-    this.chain = task.catch(() => false);
-    return task;
   }
   async run(request) {
     const id = request.id;
@@ -2318,27 +2519,41 @@ var SwitchCoordinator = class {
     if (!this.isCurrent(request)) {
       return false;
     }
-    const clicked = await this.adapter.clickSession(id);
-    if (!this.isCurrent(request)) {
+    return this.enqueueClick(async () => {
+      if (!this.isCurrent(request)) {
+        return false;
+      }
+      const clicked = await this.adapter.clickSession(id);
+      if (!this.isCurrent(request)) {
+        return false;
+      }
+      if (!clicked.ok) {
+        this.fail(request, clicked.fail);
+        return false;
+      }
+      const evidence = await this.waitForEvidence(request);
+      if (!this.isCurrent(request)) {
+        return false;
+      }
+      if (evidence) {
+        return this.finish(request, evidence);
+      }
+      this.warn(
+        "switch-unconfirmed",
+        "已在原生浮层里点了会话 " + id + "，但 " + SWITCH_CONFIRM_TIMEOUT + "ms 内没有读到确认信号，暂不提交高亮，等下一轮刷新核对"
+      );
+      this.onFailure("unconfirmed");
       return false;
-    }
-    if (!clicked.ok) {
-      this.fail(request, clicked.fail);
-      return false;
-    }
-    const evidence = await this.waitForEvidence(request);
-    if (!this.isCurrent(request)) {
-      return false;
-    }
-    if (evidence) {
-      return this.finish(request, evidence);
-    }
-    this.warn(
-      "switch-unconfirmed",
-      "已在原生浮层里点了会话 " + id + "，但 " + SWITCH_CONFIRM_TIMEOUT + "ms 内没有读到确认信号，暂不提交高亮，等下一轮刷新核对"
-    );
-    this.onFailure("unconfirmed");
-    return false;
+    });
+  }
+  /**
+   * 原生浮层是全局单例，只把点击兜底串行起来；
+   * 原生 switchSession 自己排队，不需要再让新请求等旧请求跑完。
+   */
+  enqueueClick(task) {
+    const run = this.clickChain.then(task, task);
+    this.clickChain = run.then(() => void 0, () => void 0);
+    return run;
   }
   /**
    * 走原生实例的 switchSession。
@@ -2534,6 +2749,37 @@ var SessionStore = class {
     return changed;
   }
   /**
+   * 关闭当前页签时先把选中态预落到相邻目标。
+   *
+   * 原生切换仍要走完保存/加载/过渡，不能等它确认了才让标签栏有高亮；
+   * 这里只改 activeId/lastKnownSessionId，保留 pending 供协调器继续跟踪，
+   * 原生确认后由 commitActive 收尾，失败则由 resetActive 清掉。
+   */
+  previewActive(id) {
+    if (!id) {
+      return false;
+    }
+    const changed = this.activeId !== id;
+    this.activeId = id;
+    this.lastKnownSessionId = id;
+    return changed;
+  }
+  /**
+   * 清掉当前会话的活动状态，回到“没有可显示会话”的空状态。
+   *
+   * 关闭最后一个页签后由插件调用：此时原生面板已经切到新会话空状态，
+   * 这里把 activeId / lastKnownSessionId / pending 一并清掉，避免下一轮同步
+   * 又把刚关闭的会话认成当前会话。sessions、unread 等数据不动。
+   */
+  resetActive() {
+    const changed = !!(this.activeId || this.lastKnownSessionId || this.pendingSwitchId);
+    this.activeId = "";
+    this.lastKnownSessionId = "";
+    this.pendingSwitchId = "";
+    this.pendingSwitchAt = 0;
+    return changed;
+  }
+  /**
    * 记录一次「用户请求切换」。它只是请求，不改变 activeId。
    */
   requestSwitch(id) {
@@ -2645,6 +2891,7 @@ function sanitizeSettings(raw) {
   }
   settings.completionToast = settings.completionNotify !== "off";
   settings.contentScanLimit = normalizeContentScanLimit(settings.contentScanLimit);
+  settings.searchScope = normalizeSearchScope(settings.searchScope);
   settings.hotkeyScope = normalizeHotkeyScope(settings.hotkeyScope);
   const usedBindings = /* @__PURE__ */ new Set();
   for (const definition of HOTKEY_DEFINITIONS) {
@@ -3134,7 +3381,6 @@ var TabBar = class {
     const instanceId = this.ctx.adapter.instanceSessionId();
     if (instanceId && store.has(instanceId)) {
       this.ctx.clearWarn("instance-unsaved");
-      store.lastKnownSessionId = instanceId;
       return instanceId;
     }
     if (instanceId) {
@@ -3148,7 +3394,6 @@ var TabBar = class {
     }
     const popupId = this.ctx.adapter.readPopupActiveId();
     if (popupId && store.has(popupId)) {
-      store.lastKnownSessionId = popupId;
       return popupId;
     }
     if (store.lastKnownSessionId && store.has(store.lastKnownSessionId)) {
@@ -3173,8 +3418,18 @@ var TabBar = class {
     return "";
   }
   resolveActive() {
+    if (this.plugin && this.plugin.emptyResetting) {
+      return false;
+    }
     const next = this.detectActiveId();
     if (!next) {
+      return false;
+    }
+    if (this.plugin && typeof this.plugin.isClosedTab === "function" && this.plugin.isClosedTab(next)) {
+      this.store.lastKnownSessionId = "";
+      if (typeof this.plugin.handleClosedActive === "function") {
+        this.plugin.handleClosedActive(next);
+      }
       return false;
     }
     this.store.lastKnownSessionId = next;
@@ -3198,6 +3453,9 @@ var TabBar = class {
    */
   maybeRestore() {
     if (this.destroyed) {
+      return false;
+    }
+    if (this.plugin && this.plugin.emptyResetting) {
       return false;
     }
     const state = restoreStateOf(this.plugin);
@@ -3839,7 +4097,7 @@ var TabBar = class {
     }
     this.plugin.markRestored();
     this.store.requestSwitch(id);
-    this.plugin.openTab(id);
+    this.plugin.openTab(id, true);
     this.store.markRead(id);
     this.plugin.queueSave(true);
     this.render(false);
@@ -3923,11 +4181,16 @@ function pickerItemHtml(options) {
 
 // src/ui/session-picker.js
 var FILTERS = ["all", "running", "unread"];
+var PIN_FILTERS = ["all", "pinned", "unpinned"];
+var TIME_FILTERS = ["all", "today", "week", "month"];
+var DAY_MS = 24 * 60 * 60 * 1e3;
 function openSessionPicker(context) {
   const L = context.plugin.L;
   const store = context.store;
   const contentIndex = context.contentIndex || null;
   let filter = "all";
+  let pinFilter = "all";
+  let timeFilter = "all";
   let activeIndex = 0;
   let visible = [];
   let debounceTimer = 0;
@@ -3941,7 +4204,7 @@ function openSessionPicker(context) {
   const dialog = new import_siyuan.Dialog({
     title: L.pickerTitle,
     width: pickerDialogWidth(),
-    content: '<div class="b3-dialog__content agent-tabs-picker"><input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' + escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '"><div class="agent-tabs-picker__filters" role="tablist">' + FILTERS.map((key) => '<button type="button" class="b3-button b3-button--outline fn__size200" data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' + escapeHtml(labelOf(L, key)) + "</button>").join("") + '</div><div class="agent-tabs-picker__status" data-role="status" aria-live="polite"></div><div class="agent-tabs-picker__list" data-role="list" role="listbox" aria-label="' + escapeHtml(L.pickerTitle) + '"></div><div class="agent-tabs-picker__footer"><button type="button" class="b3-button b3-button--outline" data-action="retry">' + escapeHtml(L.pickerRetry) + '</button><button type="button" class="b3-button b3-button--outline" data-action="manager">' + escapeHtml(L.pickerOpenManager) + '</button><span class="agent-tabs-picker__hint">' + escapeHtml(L.keyboardHint) + "</span></div></div>"
+    content: '<div class="b3-dialog__content agent-tabs-picker"><input class="b3-text-field fn__block" data-role="search" type="text" placeholder="' + escapeHtml(L.pickerPlaceholder) + '" aria-label="' + escapeHtml(L.pickerTitle) + '"><div class="agent-tabs-picker__filters" role="tablist">' + FILTERS.map((key) => '<button type="button" class="b3-button b3-button--outline fn__size200" data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' + escapeHtml(labelOf(L, key)) + "</button>").join("") + '</div><div class="agent-tabs-picker__selects"><select class="b3-select fn__flex-center" data-role="pin-filter" aria-label="' + escapeHtml(L.pickerPin || "") + '">' + PIN_FILTERS.map((key) => '<option value="' + key + '"' + (key === pinFilter ? " selected" : "") + ">" + escapeHtml(pinLabelOf(L, key)) + "</option>").join("") + '</select><select class="b3-select fn__flex-center" data-role="time-filter" aria-label="' + escapeHtml(L.pickerTime || "") + '">' + TIME_FILTERS.map((key) => '<option value="' + key + '"' + (key === timeFilter ? " selected" : "") + ">" + escapeHtml(timeLabelOf(L, key)) + "</option>").join("") + '</select></div><div class="agent-tabs-picker__status" data-role="status" aria-live="polite"></div><div class="agent-tabs-picker__list" data-role="list" role="listbox" aria-label="' + escapeHtml(L.pickerTitle) + '"></div><div class="agent-tabs-picker__footer"><button type="button" class="b3-button b3-button--outline" data-action="retry">' + escapeHtml(L.pickerRetry) + '</button><button type="button" class="b3-button b3-button--outline" data-action="manager">' + escapeHtml(L.pickerOpenManager) + '</button><span class="agent-tabs-picker__hint">' + escapeHtml(L.keyboardHint) + "</span></div></div>"
   });
   const root = dialog.element;
   const input = root.querySelector('[data-role="search"]');
@@ -3959,6 +4222,27 @@ function openSessionPicker(context) {
     }
     return labels.pickerAll;
   }
+  function pinLabelOf(labels, key) {
+    if (key === "pinned") {
+      return labels.pickerPinned || "";
+    }
+    if (key === "unpinned") {
+      return labels.pickerUnpinned || "";
+    }
+    return labels.pickerPinAll || "";
+  }
+  function timeLabelOf(labels, key) {
+    if (key === "today") {
+      return labels.pickerTimeToday || "";
+    }
+    if (key === "week") {
+      return labels.pickerTimeWeek || "";
+    }
+    if (key === "month") {
+      return labels.pickerTimeMonth || "";
+    }
+    return labels.pickerTimeAll || "";
+  }
   function matches(session, keyword) {
     if (filter === "running" && !session.agentRunning) {
       return false;
@@ -3966,10 +4250,35 @@ function openSessionPicker(context) {
     if (filter === "unread" && !store.isUnread(session.id)) {
       return false;
     }
+    if (pinFilter !== "all") {
+      const pinned = context.plugin.isPinned(session.id) || session.pinnedAt > 0;
+      if (pinFilter === "pinned" ? !pinned : pinned) {
+        return false;
+      }
+    }
+    if (!matchesTime(session)) {
+      return false;
+    }
     if (!keyword) {
       return true;
     }
     return (session.title || "").toLowerCase().includes(keyword);
+  }
+  function matchesTime(session, now = Date.now()) {
+    if (timeFilter === "all") {
+      return true;
+    }
+    const updatedAt = Number(session.updatedAt) || 0;
+    if (!updatedAt) {
+      return false;
+    }
+    if (timeFilter === "today") {
+      const start = new Date(now);
+      start.setHours(0, 0, 0, 0);
+      return updatedAt >= start.getTime();
+    }
+    const days = timeFilter === "week" ? 7 : 30;
+    return updatedAt >= now - days * DAY_MS;
   }
   function candidates() {
     return store.sessions.filter((session) => matches(session, ""));
@@ -3996,6 +4305,18 @@ function openSessionPicker(context) {
     query = keyword;
     results = titleResults(keyword);
     activeIndex = 0;
+  }
+  function applyFilterChange() {
+    activeIndex = 0;
+    queryToken++;
+    const keyword = normalizeQuery(input.value || "");
+    resetToTitle(keyword);
+    scanning = false;
+    progress = null;
+    render();
+    if (keyword.length >= CONTENT_MIN_QUERY) {
+      startContentSearch(keyword);
+    }
   }
   function noticeText(total) {
     if (!notice) {
@@ -4198,7 +4519,7 @@ function openSessionPicker(context) {
       return;
     }
     const session = entry.session;
-    context.plugin.openTab(session.id);
+    context.plugin.openTab(session.id, true);
     store.markRead(session.id);
     context.plugin.queueSave(true);
     const keyword = entry.match && entry.match.snippet ? query : "";
@@ -4310,6 +4631,24 @@ function openSessionPicker(context) {
       dialog.destroy();
     }
   });
+  root.addEventListener("change", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) {
+      return;
+    }
+    const role = target.getAttribute("data-role");
+    if (role === "pin-filter") {
+      pinFilter = PIN_FILTERS.includes(target.value) ? target.value : "all";
+      target.value = pinFilter;
+      applyFilterChange();
+      return;
+    }
+    if (role === "time-filter") {
+      timeFilter = TIME_FILTERS.includes(target.value) ? target.value : "all";
+      target.value = timeFilter;
+      applyFilterChange();
+    }
+  });
   root.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) {
@@ -4321,16 +4660,7 @@ function openSessionPicker(context) {
       root.querySelectorAll("[data-filter]").forEach((btn) => {
         btn.setAttribute("aria-selected", String(btn === filterBtn));
       });
-      activeIndex = 0;
-      queryToken++;
-      const keyword = normalizeQuery(input.value || "");
-      resetToTitle(keyword);
-      scanning = false;
-      progress = null;
-      render();
-      if (keyword.length >= CONTENT_MIN_QUERY) {
-        startContentSearch(keyword);
-      }
+      applyFilterChange();
       return;
     }
     const actionBtn = target.closest("[data-action]");
@@ -5179,6 +5509,15 @@ var FALLBACK_LABELS = {
   pickerAll: "全部",
   pickerRunning: "运行中",
   pickerUnread: "未读",
+  pickerPin: "固定状态",
+  pickerPinAll: "全部",
+  pickerPinned: "已固定",
+  pickerUnpinned: "未固定",
+  pickerTime: "时间范围",
+  pickerTimeAll: "全部时间",
+  pickerTimeToday: "今天",
+  pickerTimeWeek: "近 7 天",
+  pickerTimeMonth: "近 30 天",
   pickerTotal: "共 ${count} 个结果",
   pickerLimited: "仅显示前 ${shown} 个，请输入更多关键字",
   pickerIncomplete: "会话列表不完整，结果可能缺失",
@@ -5218,6 +5557,18 @@ var FALLBACK_LABELS = {
   contentIndexUsageNone: "未保存任何正文索引",
   contentIndexUsageFailed: "无法读取正文索引占用",
   contentIndexUsageLoading: "正在读取…",
+  contentIndexUpdated: "最近一次写入正文索引",
+  contentIndexUpdatedValue: "${time}",
+  contentIndexUpdatedNone: "尚未写入",
+  contentIndexUpdatedFailed: "无法读取写入时间",
+  contentIndexUpdatedLoading: "正在读取…",
+  contentIndexScope: "正文搜索范围",
+  contentIndexScopeText: "用户与助手正文（默认）",
+  contentIndexScopeExtended: "包含工具输出与附件名",
+  contentIndexScopeHint: "扩展范围会读取工具输出和附件文件名；开启正文索引时同样以明文 JSON 落盘。",
+  contentIndexScopeConfirmTitle: "切换到扩展搜索范围",
+  contentIndexScopeConfirm: "切换后搜索会读取工具输出和附件文件名。若已开启正文索引，这些内容会以明文 JSON 保存在思源的 data/storage/petal 目录，并随思源备份与云同步。确定要切换吗？",
+  contentIndexScopeConfirmOk: "仍要切换",
   persistHint: "开启后，用户与助手的完整正文会以明文 JSON 保存在思源的 data/storage/petal 目录，并随思源备份与云同步；关闭时索引只保留在内存中，重启后需要重新扫描。",
   persistEnableTitle: "开启正文索引",
   persistEnableConfirm: "开启后，用户与助手的完整正文会以明文 JSON 保存在思源的 data/storage/petal 目录，并随思源备份与云同步。确定要开启吗？",
@@ -5440,6 +5791,7 @@ function openSettingsDialog(plugin) {
   activatePane("general");
   const diagBox = root.querySelector('[data-role="diag"]');
   const usageBox = root.querySelector('[data-role="content-usage"]');
+  const updatedBox = root.querySelector('[data-role="content-updated"]');
   const notifyHint = root.querySelector('[data-role="notify-hint"]');
   const notifyStatus = root.querySelector('[data-role="notify-status"]');
   const notifyEffective = root.querySelector('[data-role="notify-effective"]');
@@ -5580,6 +5932,17 @@ function openSettingsDialog(plugin) {
           count: usage.entries,
           size: formatBytes(usage.totalBytes),
           bytes: usage.totalBytes
+        });
+      }
+    }
+    if (updatedBox) {
+      if (!stats || !stats.available) {
+        updatedBox.textContent = L.contentIndexUpdatedFailed;
+      } else if (!stats.lastWriteAt) {
+        updatedBox.textContent = L.contentIndexUpdatedNone;
+      } else {
+        updatedBox.textContent = fillLabel(L.contentIndexUpdatedValue, {
+          time: formatTime2(stats.lastWriteAt)
         });
       }
     }
@@ -5762,6 +6125,32 @@ function openSettingsDialog(plugin) {
       }
       return;
     }
+    if (key === "searchScope") {
+      const next = normalizeSearchScope(target.value);
+      if (next === "extended" && settings.searchScope !== "extended") {
+        const confirmed = await confirmDialog({
+          title: L.contentIndexScopeConfirmTitle,
+          content: L.contentIndexScopeConfirm,
+          cancelLabel: L.cancel,
+          okLabel: L.contentIndexScopeConfirmOk
+        });
+        if (!confirmed) {
+          target.value = settings.searchScope;
+          return;
+        }
+      }
+      const changed = settings.searchScope !== next;
+      settings.searchScope = next;
+      target.value = next;
+      if (changed) {
+        if (plugin.contentIndex && typeof plugin.contentIndex.resetScope === "function") {
+          await plugin.contentIndex.resetScope();
+        }
+        await renderUsage();
+      }
+      plugin.queueSave(true);
+      return;
+    }
     if (key === "completionNotify") {
       const value = target.value;
       settings.completionNotify = COMPLETION_NOTIFY_MODES.includes(value) ? value : DEFAULT_SETTINGS.completionNotify;
@@ -5846,6 +6235,10 @@ function buildSettingsContent(settings, L, prefix) {
       L.contentScanLimit,
       '<input class="b3-text-field b3-text-field--text" data-setting="contentScanLimit" type="number" min="' + SETTINGS_LIMITS.contentScanLimit[0] + '" max="' + SETTINGS_LIMITS.contentScanLimit[1] + '" step="1" value="' + settings.contentScanLimit + '">'
     ) + row(
+      "searchScope",
+      L.contentIndexScope,
+      '<select class="b3-select fn__flex-center" data-setting="searchScope">' + scopeOption("text", L.contentIndexScopeText, settings.searchScope) + scopeOption("extended", L.contentIndexScopeExtended, settings.searchScope) + "</select>"
+    ) + '<div class="agent-tabs-settings__hint" data-role="scope-hint">' + L.contentIndexScopeHint + "</div>" + row(
       "persistContentIndex",
       L.persistContentIndex,
       '<input class="b3-switch fn__flex-center" data-setting="persistContentIndex" type="checkbox"' + (settings.persistContentIndex ? " checked" : "") + ">"
@@ -5853,6 +6246,10 @@ function buildSettingsContent(settings, L, prefix) {
       "contentIndexUsage",
       L.contentIndexUsage,
       '<span class="agent-tabs-settings__usage" data-role="content-usage">' + L.contentIndexUsageLoading + "</span>"
+    ) + row(
+      "contentIndexUpdated",
+      L.contentIndexUpdated,
+      '<span class="agent-tabs-settings__usage" data-role="content-updated">' + L.contentIndexUpdatedLoading + "</span>"
     ) + '</div><div class="agent-tabs-settings__actions"><button class="b3-button b3-button--outline" data-action="clear-content">' + L.contentClearIndex + "</button></div>"
   );
   const hotkeys = pane(
@@ -5916,6 +6313,9 @@ function confirmClear(L) {
 function notifyOption(value, label, current) {
   return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
 }
+function scopeOption(value, label, current) {
+  return '<option value="' + value + '"' + (value === current ? " selected" : "") + ">" + label + "</option>";
+}
 function hotkeyLabel(definition, L) {
   return definition.labelKey === "hotkeyJump" ? L.hotkeyJump.replace("${n}", String(definition.jumpIndex)) : L[definition.labelKey];
 }
@@ -5926,6 +6326,15 @@ function hotkeyRow(definition, settings, L) {
 }
 function fillLabel(template, values) {
   return String(template).replace(/\$\{(\w+)\}/g, (match, name) => Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match);
+}
+function formatTime2(timestamp) {
+  const value = Number(timestamp);
+  const date = new Date(value);
+  if (!Number.isFinite(value) || Number.isNaN(date.getTime())) {
+    return String(timestamp);
+  }
+  const pad = (number) => String(number).padStart(2, "0");
+  return date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 function formatBytes(bytes) {
   const value = Number(bytes) || 0;
@@ -5942,7 +6351,7 @@ function row(setting, label, control) {
 }
 
 // src/index.js
-var PLUGIN_VERSION = true ? "0.5.2" : "0.0.0-dev";
+var PLUGIN_VERSION = true ? "0.6.0" : "0.0.0-dev";
 var SAVE_DEBOUNCE = 400;
 var ENSURE_DELAY = 200;
 var PANEL_WAIT_MS = 8e3;
@@ -5964,6 +6373,11 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     this.pinLocks = /* @__PURE__ */ new Map();
     this.pickerOpen = false;
     this.findBar = null;
+    this.emptyResetting = false;
+    this.emptyResetPromise = null;
+    this.closedTabIds = /* @__PURE__ */ new Set();
+    this.closedWatchTimer = 0;
+    this.closedWatchUntil = 0;
     this.managerPromise = null;
     this.lastManagerResult = null;
     this.recentClosed = [];
@@ -5989,14 +6403,19 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       budgetEntries: CONTENT_DISK_ENTRIES
     });
     this.contentIndex = createContentIndex({
-      repository: createContentRepository(this.requester, () => this.isAlive()),
+      repository: createContentRepository(
+        this.requester,
+        () => this.isAlive(),
+        () => this.settings.searchScope
+      ),
       storage: this.contentStorage,
       // 传函数而不是值：设置面板改完立刻生效，不用重载插件。
       // 关掉之后既不再读盘也不再写盘，但已经攒着的那批会先落盘再停。
       persist: () => this.settings.persistContentIndex,
       isAlive: () => this.isAlive(),
       warn: (key, ...args) => this.warn("content-" + key, ...args),
-      scanLimit: () => this.settings.contentScanLimit
+      scanLimit: () => this.settings.contentScanLimit,
+      scopeSource: () => this.settings.searchScope
     });
     this.adapter = createAgentPanelAdapter({
       getPanel: () => this.panelElement(),
@@ -6022,12 +6441,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
         }
       },
       onCommit: (id) => {
-        this.openTab(id);
-        this.markRestored();
-        this.queueSave(true);
-        if (this.tabBar) {
-          this.tabBar.render(true);
-        }
+        this.onSwitchCommit(id);
       },
       onFailure: (reason) => {
         if (reason === "unconfirmed" || reason === "switch-timeout") {
@@ -6077,6 +6491,11 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       this.observer.disconnect();
       this.observer = null;
     }
+    if (this.closedWatchTimer) {
+      window.clearTimeout(this.closedWatchTimer);
+      this.closedWatchTimer = 0;
+    }
+    this.closedWatchUntil = 0;
     if (this.tabBar) {
       this.tabBar.destroy();
       this.tabBar = null;
@@ -6252,11 +6671,29 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
   isOpen(id) {
     return this.state.openTabs.includes(id);
   }
-  openTab(id) {
+  openTab(id, explicit) {
+    if (explicit) {
+      this.forgetClosedTab(id);
+    }
     if (!this.isOpen(id)) {
       this.state.openTabs.push(id);
     }
     this.setActiveTab(id);
+  }
+  /** 标记一个页签已关闭：同步、迟到提交和恢复都不得自动把它加回来。 */
+  markClosedTab(id) {
+    if (!(this.closedTabIds instanceof Set)) {
+      this.closedTabIds = /* @__PURE__ */ new Set();
+    }
+    this.closedTabIds.add(id);
+  }
+  isClosedTab(id) {
+    return !!(id && this.closedTabIds instanceof Set && this.closedTabIds.has(id));
+  }
+  forgetClosedTab(id) {
+    if (this.closedTabIds instanceof Set) {
+      this.closedTabIds.delete(id);
+    }
   }
   /**
    * 记住「当前停在哪个页签」。
@@ -6278,10 +6715,259 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       return false;
     }
     this.state.openTabs.splice(index, 1);
+    this.markClosedTab(id);
     if (this.state.activeTabId === id) {
       this.state.activeTabId = "";
     }
     return true;
+  }
+  /**
+   * 原生面板当前真正显示的会话 id：原生实例优先（正文/滚动区由它驱动），
+   * 拿不到实例时退回插件活动页签，最后才看同步确认的 activeId。
+   */
+  currentDisplayedId() {
+    if (this.adapter && typeof this.adapter.instanceSessionId === "function") {
+      const nativeId = this.adapter.instanceSessionId();
+      if (nativeId) {
+        return nativeId;
+      }
+    }
+    return this.state.activeTabId || this.store.activeId || "";
+  }
+  /**
+   * 本次关闭的标签里，是否有正在显示（或插件仍认作活动）的会话。
+   * 非当前标签关闭时返回空串，调用方据此保持当前会话不动。
+   */
+  displayedClosedId(closedIds) {
+    const ids = new Set(closedIds);
+    const displayed = this.currentDisplayedId();
+    if (displayed && ids.has(displayed)) {
+      return displayed;
+    }
+    if (!displayed) {
+      const active = this.store.activeId;
+      if (active && ids.has(active)) {
+        return active;
+      }
+    }
+    return "";
+  }
+  /**
+   * 切换协调器确认切换后提交活动标签。
+   * 切换在飞时目标标签被关掉的情况下，迟到的提交绝不能把标签加回来；
+   * 当前内容还在已关闭会话上就重新选一个仍打开的标签，否则回空状态。
+   */
+  onSwitchCommit(id) {
+    if (!this.isOpen(id)) {
+      this.handleClosedActive(id);
+      return false;
+    }
+    this.openTab(id);
+    this.markRestored();
+    this.queueSave(true);
+    if (this.tabBar) {
+      this.tabBar.render(true);
+    }
+    return true;
+  }
+  /**
+   * 同步/迟到提交发现原生仍停在已关闭的会话上：不要把它加回页签，
+   * 清掉指向它的活动记录，并切到仍打开的优先目标（待切换目标、当前页签、首个页签）。
+   * 一个打开的页签都没有时回到原生空状态。
+   */
+  handleClosedActive(closedId) {
+    if (!this.isAlive() || this.emptyResetting) {
+      return false;
+    }
+    const remaining = this.tabBar ? this.tabBar.computeTabs() : this.store.sessions.filter((session) => this.isOpen(session.id));
+    const store = this.store;
+    if (store.lastKnownSessionId === closedId) {
+      store.lastKnownSessionId = "";
+    }
+    if (store.activeId === closedId) {
+      store.activeId = "";
+    }
+    if (store.pendingSwitchId === closedId) {
+      store.cancelSwitch();
+    }
+    if (remaining.length === 0) {
+      void this.resetToEmptyState();
+      return false;
+    }
+    const pending = store.pendingSwitchId;
+    let target = "";
+    if (pending && pending !== closedId && this.isOpen(pending)) {
+      target = pending;
+    }
+    if (!target && this.state.activeTabId && this.state.activeTabId !== closedId && this.isOpen(this.state.activeTabId)) {
+      target = this.state.activeTabId;
+    }
+    if (!target) {
+      target = remaining[0].id;
+    }
+    const current = this.coordinator && this.coordinator.current;
+    if (current && current.id === target) {
+      return false;
+    }
+    void this.switchTo(target).then((ok) => {
+      if (!ok && this.isAlive()) {
+        void this.resetToEmptyState();
+      }
+    });
+    return true;
+  }
+  /**
+   * 关闭当前页签时，原生切换尚未完成，但选中态不应停在已消失的页签上。
+   * 先把活动页签和 store 的 activeId 预落到相邻目标，让高亮立即跟上；
+   * pending 保留给协调器跟踪，原生确认或失败后再由 commit/reset 收尾。
+   */
+  previewClosingTarget(id) {
+    if (!id || !this.isOpen(id)) {
+      return false;
+    }
+    this.state.activeTabId = id;
+    if (this.store && typeof this.store.previewActive === "function") {
+      this.store.previewActive(id);
+    }
+    if (this.tabBar) {
+      this.tabBar.render(false);
+    }
+    return true;
+  }
+  /**
+   * 关闭页签后短时间高频核对原生面板。
+   * 原生切换可能串行排队，在关闭之后才落到被关闭的会话上；
+   * 同时原生 sessionId 往往先于正文渲染完成，提前核对也能立刻提交活动标签，
+   * 不必等 250/750/1500/3000ms 的固定阶梯。
+   */
+  watchClosedTabs() {
+    if (!this.isAlive()) {
+      return;
+    }
+    this.closedWatchUntil = Date.now() + CLOSED_WATCH_WINDOW;
+    if (this.closedWatchTimer) {
+      return;
+    }
+    const schedule = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window.setTimeout.bind(window) : setTimeout;
+    const tick = () => {
+      this.closedWatchTimer = 0;
+      if (!this.isAlive() || Date.now() >= this.closedWatchUntil) {
+        return;
+      }
+      if (this.tabBar && typeof this.tabBar.resolveActive === "function" && !this.emptyResetting) {
+        try {
+          this.tabBar.resolveActive();
+        } catch (error) {
+          this.warn("closed-watch", "关闭后核对当前会话失败：" + String(error && error.message || error));
+        }
+      }
+      if (!this.isAlive() || Date.now() >= this.closedWatchUntil) {
+        return;
+      }
+      this.closedWatchTimer = schedule(tick, CLOSED_WATCH_INTERVAL);
+      if (this.closedWatchTimer && typeof this.closedWatchTimer.unref === "function") {
+        this.closedWatchTimer.unref();
+      }
+    };
+    this.closedWatchTimer = schedule(tick, CLOSED_WATCH_INTERVAL);
+    if (this.closedWatchTimer && typeof this.closedWatchTimer.unref === "function") {
+      this.closedWatchTimer.unref();
+    }
+  }
+  /**
+   * 关闭页签后，如果被关掉的正是当前显示的会话，就把原生面板也切走：
+   * 还有打开的页签就切到相邻页签（优先右侧，末尾回退左侧）；
+   * 一个都不剩就回到原生新会话空状态，避免已关闭会话继续留在正文和滚动区里。
+   * 关闭的是非当前页签时不动当前会话。
+   */
+  settleClosedTabs(closedIds, tabsBefore, anchorId) {
+    if (!this.isAlive() || !Array.isArray(closedIds) || closedIds.length === 0) {
+      return;
+    }
+    this.watchClosedTabs();
+    const closed = new Set(closedIds);
+    const pending = this.store.pendingSwitchId;
+    const pendingClosed = !!pending && closed.has(pending);
+    if (pendingClosed && this.coordinator && typeof this.coordinator.invalidate === "function") {
+      this.coordinator.invalidate();
+    }
+    const remaining = this.tabBar ? this.tabBar.computeTabs() : this.store.sessions.filter((session) => this.isOpen(session.id));
+    if (remaining.length === 0) {
+      void this.resetToEmptyState();
+      return;
+    }
+    let anchor = anchorId || this.displayedClosedId(closedIds);
+    if (!anchor && pendingClosed) {
+      const displayed = this.currentDisplayedId();
+      const stillOpen = !!displayed && remaining.some((session) => session.id === displayed);
+      if (!stillOpen) {
+        anchor = pending;
+      }
+    }
+    if (!anchor) {
+      return;
+    }
+    const previous = Array.isArray(tabsBefore) ? tabsBefore : [];
+    const index = previous.findIndex((session) => session.id === anchor);
+    const targetIndex = index < 0 ? 0 : Math.max(0, Math.min(index, remaining.length - 1));
+    const target = remaining[targetIndex];
+    if (!target) {
+      return;
+    }
+    this.previewClosingTarget(target.id);
+    void this.switchTo(target.id).then((ok) => {
+      if (!ok && this.isAlive()) {
+        void this.resetToEmptyState();
+      }
+    });
+  }
+  /**
+   * 没有可显示的页签时回到原生新会话空状态。
+   * 先让原生面板完成清空，成功后才清插件侧活动会话，避免同步周期把刚关闭的会话
+   * 又从原生 sessionId 认回来。等待期间设 emptyResetting 守卫，刷新/恢复不得
+   * 再把旧页签认回来；同时作废在飞的切换，防止迟到提交重开已关闭标签。
+   */
+  resetToEmptyState() {
+    if (!this.isAlive()) {
+      return Promise.resolve(false);
+    }
+    if (this.emptyResetPromise) {
+      return this.emptyResetPromise;
+    }
+    this.emptyResetting = true;
+    const tabsAtStart = this.state.openTabs.slice();
+    if (this.coordinator && typeof this.coordinator.invalidate === "function") {
+      this.coordinator.invalidate();
+    }
+    this.emptyResetPromise = (async () => {
+      let ok = false;
+      try {
+        ok = await this.adapter.openEmptyState();
+      } catch (error) {
+        this.warn("empty-state", "回到空状态失败：" + String(error && error.message || error));
+      }
+      if (!this.isAlive() || !ok) {
+        return false;
+      }
+      if (this.state.openTabs.some((id) => !tabsAtStart.includes(id))) {
+        return false;
+      }
+      if (typeof this.store.resetActive === "function") {
+        this.store.resetActive();
+      }
+      if (this.state.activeTabId) {
+        this.setActiveTab("");
+      }
+      if (this.tabBar) {
+        this.tabBar.render(true);
+      }
+      this.queueSave(true);
+      return true;
+    })().finally(() => {
+      this.emptyResetting = false;
+      this.emptyResetPromise = null;
+    });
+    return this.emptyResetPromise;
   }
   /**
    * 完整同步里已经不存在的会话：页签与固定记录一并清掉。
@@ -6923,6 +7609,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       }
       const index = Math.min(Math.max(Number(item.index) || 0, 0), this.state.openTabs.length);
       this.state.openTabs.splice(index, 0, item.id);
+      this.forgetClosedTab(item.id);
       restored += 1;
     }
     if (restored > 0) {
@@ -6946,7 +7633,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     }
     const added = !this.isOpen(id);
     if (added) {
-      this.openTab(id);
+      this.openTab(id, true);
     } else {
       this.setActiveTab(id);
     }
@@ -6963,6 +7650,8 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (!id || !this.isOpen(id)) {
       return;
     }
+    const anchorId = this.displayedClosedId([id]);
+    const tabsBefore = this.tabBar ? this.tabBar.computeTabs() : [];
     this.recordClosedBatch([id]);
     if (this.closeTab(id)) {
       this.store.markRead(id);
@@ -6970,6 +7659,7 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
       if (this.tabBar) {
         this.tabBar.render(false);
       }
+      this.settleClosedTabs([id], tabsBefore, anchorId);
     }
   }
   /**
@@ -6995,13 +7685,20 @@ var AgentSessionTabs = class extends import_siyuan3.Plugin {
     if (targets.length === 0) {
       return;
     }
+    const anchorId = this.displayedClosedId(targets.map((session) => session.id));
     this.recordClosedBatch(targets.map((session) => session.id));
+    const closedIds = [];
     for (const session of targets) {
-      this.closeTab(session.id);
+      if (this.closeTab(session.id)) {
+        closedIds.push(session.id);
+      }
     }
     this.queueSave(true);
     if (this.tabBar) {
       this.tabBar.render(true);
+    }
+    if (closedIds.length > 0) {
+      this.settleClosedTabs(closedIds, tabs, anchorId);
     }
     if (mode === "all") {
       (0, import_siyuan3.showMessage)(L.closeAllDone, 3e3);

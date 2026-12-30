@@ -46,6 +46,8 @@ function charCount(segments) {
  * - scanLimit: 候选上限，可传数字或 () => 数字。
  *   传函数是因为设置面板改完要立刻生效：索引是插件级长生命周期的，
  *   创建时取一次值会让用户改完设置还得重载插件才管用。
+ * - scopeSource: () => "text" | "extended"，可选，默认 "text"。
+ *   搜索范围切换时由设置页调用 resetScope() 清空内存与磁盘索引。
  */
 export function createContentIndex(options) {
     const repository = options.repository;
@@ -58,6 +60,9 @@ export function createContentIndex(options) {
     const scanLimitSource = typeof options.scanLimit === "function"
         ? options.scanLimit
         : () => (options.scanLimit === undefined ? CONTENT_SCAN_LIMIT : options.scanLimit);
+    const scopeSource = typeof options.scopeSource === "function"
+        ? options.scopeSource
+        : () => "text";
     const concurrency = Number(options.concurrency) > 0 ? Number(options.concurrency) : CONTENT_CONCURRENCY;
     const batch = Number(options.batch) > 0 ? Number(options.batch) : CONTENT_BATCH;
     const saveDelay = Number(options.saveDelay) >= 0 ? Number(options.saveDelay) : CONTENT_SAVE_DELAY;
@@ -84,12 +89,20 @@ export function createContentIndex(options) {
         return normalizeContentScanLimit(scanLimitSource());
     }
 
+    /** 当前搜索范围；未知值一律按默认的正文范围处理。 */
+    function currentScope() {
+        return scopeSource() === "extended" ? "extended" : "text";
+    }
+
+    /** 范围切换代次：resetScope 后旧请求/旧写盘结果一律丢弃。 */
+    let generation = 0;
+
     /**
-     * 热缓存：sessionId → {updatedAt, loadedRevision, segments, chars, lastUsed}
+     * 热缓存：sessionId → {updatedAt, loadedRevision, segments, chars, lastUsed, scope}
      * 只放"已经读完的正文"，加载中/失败的不进缓存（失败会在下一轮重试）。
      */
     const cache = new Map();
-    /** 在途请求去重：sessionId → Promise，避免快速输入时对同一会话发两遍。 */
+    /** 在途请求去重：generation + scope + sessionId → Promise，避免快速输入时重复请求。 */
     const inflight = new Map();
 
     let cachedChars = 0;
@@ -117,6 +130,7 @@ export function createContentIndex(options) {
             dirty.clear();
             return;
         }
+        const currentGeneration = generation;
         const ids = Array.from(dirty);
         dirty.clear();
         for (const id of ids) {
@@ -125,7 +139,7 @@ export function createContentIndex(options) {
                 continue;
             }
             // persisting() 每次重新判：用户可能正写到一半关掉了开关。
-            if (!persisting()) {
+            if (!persisting() || generation !== currentGeneration || entry.scope !== currentScope()) {
                 return;
             }
             try {
@@ -134,6 +148,7 @@ export function createContentIndex(options) {
                     updatedAt: entry.updatedAt,
                     revision: entry.loadedRevision,
                     segments: entry.segments,
+                    scope: entry.scope,
                 });
             } catch (error) {
                 warn("content-index-save", "正文索引写盘失败：" +
@@ -173,23 +188,20 @@ export function createContentIndex(options) {
         evict();
     }
 
-    /** 从磁盘读一条，读到了就放进热缓存。没存过/版本不对/读坏了返回 null。 */
-    async function loadFromDisk(id, updatedAt) {
+    /** 从磁盘读一条，读到了就放进热缓存。没存过/版本不对/范围不同/读坏了返回 null。 */
+    async function loadFromDisk(id, updatedAt, scope, expectedGeneration) {
         if (!readable()) {
             return null;
         }
         let record = null;
         try {
-            record = await storage.getEntry(id);
+            record = await storage.getEntry(id, scope);
         } catch (error) {
             warn("content-index-load", "正文索引读盘失败：" +
                 String((error && error.message) || error).slice(0, 120));
             return null;
         }
-        if (!record) {
-            return null;
-        }
-        if (disposed || !isAlive()) {
+        if (!record || disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
             return null;
         }
         put(id, {
@@ -197,6 +209,7 @@ export function createContentIndex(options) {
             loadedRevision: record.revision || 0,
             segments: record.segments,
             chars: record.chars || 0,
+            scope,
         });
         return record;
     }
@@ -212,21 +225,28 @@ export function createContentIndex(options) {
      * 返回 {ok: true, segments, stale} 或 {ok: false, code}。
      * stale 表示拿到手的 updatedAt 与列表不一致，命中可以显示但要标记。
      */
-    async function load(id, updatedAt) {
-        if (disposed || !isAlive()) {
+    async function load(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+        if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
             return {ok: false, code: -1, aborted: true};
         }
         const hit = cache.get(id);
         if (hit) {
-            hit.lastUsed = Date.now();
-            if (!updatedAt || hit.updatedAt === updatedAt) {
-                return {ok: true, segments: hit.segments, stale: false};
+            if (hit.scope !== scope) {
+                // 正常情况下 resetScope 已经清空缓存；这里再兜一层，绝不混用范围。
+                cachedChars -= hit.chars;
+                cache.delete(id);
+            } else {
+                hit.lastUsed = Date.now();
+                if (!updatedAt || hit.updatedAt === updatedAt) {
+                    return {ok: true, segments: hit.segments, stale: false};
+                }
+                // 版本对不上：仍然交给调用方先显示，但要标陈旧；不在这里静默重读，
+                // 否则每次搜索都会退化成全量刷新。
+                return {ok: true, segments: hit.segments, stale: true};
             }
-            // 版本对不上：仍然交给调用方先显示，但要标陈旧；不在这里静默重读，
-            // 否则每次搜索都会退化成全量刷新。
-            return {ok: true, segments: hit.segments, stale: true};
         }
-        const pending = inflight.get(id);
+        const key = expectedGeneration + "\u0000" + scope + "\u0000" + id;
+        const pending = inflight.get(key);
         if (pending) {
             return pending;
         }
@@ -237,8 +257,8 @@ export function createContentIndex(options) {
         let wantRefresh = false;
         const promise = (async () => {
             // 先试磁盘。命中且版本一致就直接用，省掉一次真实请求。
-            const fromDisk = await loadFromDisk(id, updatedAt);
-            if (disposed || !isAlive()) {
+            const fromDisk = await loadFromDisk(id, updatedAt, scope, expectedGeneration);
+            if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
                 return {ok: false, code: -1, aborted: true};
             }
             if (fromDisk) {
@@ -251,24 +271,26 @@ export function createContentIndex(options) {
                 wantRefresh = true;
                 return {ok: true, segments: fromDisk.segments, stale: true};
             }
-            const result = await fetchAndCache(id, updatedAt);
+            const result = await fetchAndCache(id, updatedAt, scope, expectedGeneration);
             return result;
         })();
-        inflight.set(id, promise);
+        inflight.set(key, promise);
         try {
             return await promise;
         } finally {
-            inflight.delete(id);
-            if (wantRefresh && !disposed && isAlive()) {
-                void refreshFromRepository(id, updatedAt);
+            if (inflight.get(key) === promise) {
+                inflight.delete(key);
+            }
+            if (wantRefresh && !disposed && isAlive() && expectedGeneration === generation && scope === currentScope()) {
+                void refreshFromRepository(id, updatedAt, scope, expectedGeneration);
             }
         }
     }
 
     /** 走思源接口读一次，成功后放进热缓存并标记待落盘。 */
-    async function fetchAndCache(id, updatedAt) {
-        const result = await repository.fetch(id);
-        if (disposed || !isAlive()) {
+    async function fetchAndCache(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+        const result = await repository.fetch(id, scope);
+        if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
             return {ok: false, code: -1, aborted: true};
         }
         if (!result || result.ok !== true) {
@@ -282,6 +304,7 @@ export function createContentIndex(options) {
             loadedRevision: result.revision || 0,
             segments: result.segments,
             chars: charCount(result.segments),
+            scope,
         });
         // 新读到的不进 inflight：它是后台补读，不该挡住后续对同一 id 的查询。
         dirty.add(id);
@@ -295,16 +318,22 @@ export function createContentIndex(options) {
      * 不 await、不写 inflight、不抛异常——它只是"顺手把新版本读回来"，
      * 失败了下次搜索还会再试。这正是陈旧命中"先显示后刷新"的落点。
      */
-    async function refreshFromRepository(id, updatedAt) {
-        if (disposed || !isAlive() || inflight.has(id)) {
+    async function refreshFromRepository(id, updatedAt, scope = currentScope(), expectedGeneration = generation) {
+        if (disposed || !isAlive() || expectedGeneration !== generation || scope !== currentScope()) {
             return;
         }
-        const promise = fetchAndCache(id, updatedAt).catch(() => null);
-        inflight.set(id, promise);
+        const key = expectedGeneration + "\u0000" + scope + "\u0000" + id;
+        if (inflight.has(key)) {
+            return;
+        }
+        const promise = fetchAndCache(id, updatedAt, scope, expectedGeneration).catch(() => null);
+        inflight.set(key, promise);
         try {
             await promise;
         } finally {
-            inflight.delete(id);
+            if (inflight.get(key) === promise) {
+                inflight.delete(key);
+            }
         }
     }
 
@@ -388,6 +417,8 @@ export function createContentIndex(options) {
         const isCurrent = typeof params.isCurrent === "function" ? params.isCurrent : () => true;
 
         const scanLimit = currentScanLimit();
+        const scope = currentScope();
+        const expectedGeneration = generation;
         const limited = candidates.length > scanLimit;
         const targets = limited ? candidates.slice(0, scanLimit) : candidates;
         // limit 一并带出去：状态区要按「候选超过 N 个」的原话说明，
@@ -397,19 +428,19 @@ export function createContentIndex(options) {
         let index = 0;
 
         while (index < targets.length) {
-            if (disposed || !isAlive() || !isCurrent()) {
+            if (disposed || !isAlive() || !isCurrent() || expectedGeneration !== generation || scope !== currentScope()) {
                 break;
             }
             // 一批最多 batch 个，批内并发受 concurrency 限制。
             const batchItems = targets.slice(index, index + batch);
             index += batchItems.length;
             for (let start = 0; start < batchItems.length; start += concurrency) {
-                if (disposed || !isAlive() || !isCurrent()) {
+                if (disposed || !isAlive() || !isCurrent() || expectedGeneration !== generation || scope !== currentScope()) {
                     break;
                 }
                 const slice = batchItems.slice(start, start + concurrency);
                 const settled = await Promise.all(slice.map(async (candidate) => {
-                    const loaded = await load(candidate.id, candidate.updatedAt);
+                    const loaded = await load(candidate.id, candidate.updatedAt, scope, expectedGeneration);
                     return {candidate, loaded};
                 }));
                 for (const {candidate, loaded} of settled) {
@@ -443,6 +474,35 @@ export function createContentIndex(options) {
         return {results: sortResults(results), progress};
     }
 
+    /**
+     * 搜索范围切换后重建索引：作废在途请求、清空内存缓存，并清掉旧范围的磁盘索引。
+     * 不传 storage 时只清内存。
+     */
+    async function resetScope() {
+        if (disposed) {
+            return false;
+        }
+        generation++;
+        if (saveTimer) {
+            window.clearTimeout(saveTimer);
+            saveTimer = 0;
+        }
+        dirty.clear();
+        cache.clear();
+        cachedChars = 0;
+        inflight.clear();
+        if (!storage) {
+            return true;
+        }
+        try {
+            return await storage.clear();
+        } catch (error) {
+            warn("content-index-reset", "清理旧搜索范围的正文索引失败：" +
+                String((error && error.message) || error).slice(0, 120));
+            return false;
+        }
+    }
+
     /** 取消并释放：卸载时调一次，之后所有回调都静默。 */
     function dispose() {
         if (saveTimer) {
@@ -462,6 +522,7 @@ export function createContentIndex(options) {
     return {
         search,
         reconcile,
+        resetScope,
         dispose,
         /** 立刻把待写的正文落盘。测试与「立即保存」用。 */
         flush: () => flushSaves(),
@@ -483,7 +544,7 @@ export function createContentIndex(options) {
          */
         diskStats: async () => {
             if (!storage) {
-                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0};
+                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0, lastWriteAt: 0};
             }
             try {
                 const stats = await storage.diskStats();
@@ -491,11 +552,11 @@ export function createContentIndex(options) {
             } catch (error) {
                 warn("content-index-stats", "读取正文索引占用失败：" +
                     String((error && error.message) || error).slice(0, 120));
-                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0};
+                return {available: false, entries: 0, chars: 0, bytes: 0, totalBytes: 0, lastWriteAt: 0};
             }
         },
         /** 测试与诊断用：当前缓存了哪些会话。 */
         keys: () => Array.from(cache.keys()),
-        stats: () => ({sessions: cache.size, chars: cachedChars, inflight: inflight.size, disposed}),
+        stats: () => ({sessions: cache.size, chars: cachedChars, inflight: inflight.size, disposed, scope: currentScope()}),
     };
 }

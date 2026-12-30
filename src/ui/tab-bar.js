@@ -424,7 +424,6 @@ export class TabBar {
         const instanceId = this.ctx.adapter.instanceSessionId();
         if (instanceId && store.has(instanceId)) {
             this.ctx.clearWarn("instance-unsaved");
-            store.lastKnownSessionId = instanceId;
             return instanceId;
         }
         if (instanceId) {
@@ -435,7 +434,6 @@ export class TabBar {
         }
         const popupId = this.ctx.adapter.readPopupActiveId();
         if (popupId && store.has(popupId)) {
-            store.lastKnownSessionId = popupId;
             return popupId;
         }
         if (store.lastKnownSessionId && store.has(store.lastKnownSessionId)) {
@@ -462,8 +460,19 @@ export class TabBar {
     }
 
     resolveActive() {
+        if (this.plugin && this.plugin.emptyResetting) {
+            return false;
+        }
         const next = this.detectActiveId();
         if (!next) {
+            return false;
+        }
+        if (this.plugin && typeof this.plugin.isClosedTab === "function" &&
+            this.plugin.isClosedTab(next)) {
+            this.store.lastKnownSessionId = "";
+            if (typeof this.plugin.handleClosedActive === "function") {
+                this.plugin.handleClosedActive(next);
+            }
             return false;
         }
         this.store.lastKnownSessionId = next;
@@ -488,6 +497,9 @@ export class TabBar {
      */
     maybeRestore() {
         if (this.destroyed) {
+            return false;
+        }
+        if (this.plugin && this.plugin.emptyResetting) {
             return false;
         }
         const state = restoreStateOf(this.plugin);
@@ -1209,7 +1221,7 @@ export class TabBar {
         // 用户自己在原生浮层里换了会话，重启恢复就不该再把人拽回上次那个页签。
         this.plugin.markRestored();
         this.store.requestSwitch(id);
-        this.plugin.openTab(id);
+        this.plugin.openTab(id, true);
         this.store.markRead(id);
         this.plugin.queueSave(true);
         this.render(false);

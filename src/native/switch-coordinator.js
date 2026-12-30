@@ -26,8 +26,9 @@ export class SwitchCoordinator {
         this.warn = options.warn || (() => {});
         this.token = 0;
         this.current = null;
-        // 串行执行：原生浮层是全局单例，两个切换同时点会互相踩。
-        this.chain = Promise.resolve();
+        // 原生 switchSession 自带串行队列；插件只把「点击浮层」这条兜底路径串行化，
+        // 否则前一个迟迟不返回的原生切换会无谓挡住新请求。
+        this.clickChain = Promise.resolve();
         this.busy = false;
     }
 
@@ -51,13 +52,7 @@ export class SwitchCoordinator {
         this.current = request;
         this.store.requestSwitch(id);
         this.onPendingChange(id);
-        const previous = this.chain;
-        const task = (async () => {
-            try {
-                await previous;
-            } catch (error) {
-                // 前一个请求自己的异常不该影响这一次。
-            }
+        return (async () => {
             if (!this.isCurrent(request)) {
                 return false;
             }
@@ -70,8 +65,6 @@ export class SwitchCoordinator {
                 }
             }
         })();
-        this.chain = task.catch(() => false);
-        return task;
     }
 
     async run(request) {
@@ -83,29 +76,44 @@ export class SwitchCoordinator {
         if (!this.isCurrent(request)) {
             return false;
         }
-        const clicked = await this.adapter.clickSession(id);
-        if (!this.isCurrent(request)) {
+        return this.enqueueClick(async () => {
+            if (!this.isCurrent(request)) {
+                return false;
+            }
+            const clicked = await this.adapter.clickSession(id);
+            if (!this.isCurrent(request)) {
+                return false;
+            }
+            if (!clicked.ok) {
+                this.fail(request, clicked.fail);
+                return false;
+            }
+            const evidence = await this.waitForEvidence(request);
+            if (!this.isCurrent(request)) {
+                return false;
+            }
+            if (evidence) {
+                return this.finish(request, evidence);
+            }
+            // 点到了节点、但拿不到任何「真切过去了」的证据。
+            // 这时不提交 activeId（否则高亮会停在一个可能没进去的会话上），
+            // 保留 pendingSwitchId，交给下一轮刷新用真实状态确认。
+            this.warn("switch-unconfirmed",
+                "已在原生浮层里点了会话 " + id + "，但 " + SWITCH_CONFIRM_TIMEOUT +
+                "ms 内没有读到确认信号，暂不提交高亮，等下一轮刷新核对");
+            this.onFailure("unconfirmed");
             return false;
-        }
-        if (!clicked.ok) {
-            this.fail(request, clicked.fail);
-            return false;
-        }
-        const evidence = await this.waitForEvidence(request);
-        if (!this.isCurrent(request)) {
-            return false;
-        }
-        if (evidence) {
-            return this.finish(request, evidence);
-        }
-        // 点到了节点、但拿不到任何「真切过去了」的证据。
-        // 这时不提交 activeId（否则高亮会停在一个可能没进去的会话上），
-        // 保留 pendingSwitchId，交给下一轮刷新用真实状态确认。
-        this.warn("switch-unconfirmed",
-            "已在原生浮层里点了会话 " + id + "，但 " + SWITCH_CONFIRM_TIMEOUT +
-            "ms 内没有读到确认信号，暂不提交高亮，等下一轮刷新核对");
-        this.onFailure("unconfirmed");
-        return false;
+        });
+    }
+
+    /**
+     * 原生浮层是全局单例，只把点击兜底串行起来；
+     * 原生 switchSession 自己排队，不需要再让新请求等旧请求跑完。
+     */
+    enqueueClick(task) {
+        const run = this.clickChain.then(task, task);
+        this.clickChain = run.then(() => undefined, () => undefined);
+        return run;
     }
 
     /**

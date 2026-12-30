@@ -122,7 +122,7 @@ function textChars(segments) {
  * parserVersion 对不上时整批作废——提取规则变了，旧片段就不能再用。
  */
 export function parseManifest(raw) {
-    const empty = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
+    const empty = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0};
     if (!isPlainObject(raw)) {
         return empty;
     }
@@ -150,6 +150,8 @@ export function parseManifest(raw) {
             chars: Number.isFinite(charCount) && charCount > 0 ? charCount : 0,
             segments: Number(item.segments) || 0,
             lastUsed: Number(item.lastUsed) || 0,
+            // 0.5.x 的清单没有 scope，按默认的正文范围处理；扩展范围条目不能复用。
+            scope: item.scope === "extended" ? "extended" : "text",
             // 0.4.0 写出的清单没有 bytes，先记 0，第一次读占用时再补算。
             bytes: Number.isFinite(byteCount) && byteCount > 0 ? byteCount : 0,
         };
@@ -157,7 +159,14 @@ export function parseManifest(raw) {
         bytes += entry.bytes;
         entries.push(entry);
     }
-    return {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries, chars, bytes};
+    return {
+        schemaVersion: 1,
+        parserVersion: CONTENT_PARSER_VERSION,
+        entries,
+        chars,
+        bytes,
+        lastWriteAt: Number(raw.lastWriteAt) || 0,
+    };
 }
 
 /**
@@ -180,7 +189,7 @@ export function createContentIndexStorage(options) {
     const budgetEntries = Number(options.budgetEntries) > 0 ? Number(options.budgetEntries) : 0;
 
     /** 清单在内存里的副本：省得每读一个条目都重读整份清单。 */
-    let manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
+    let manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0};
     let manifestLoaded = false;
     /** 写队列：同一个 id 的写要串行，不同 id 之间不需要。 */
     const writeChain = new Map();
@@ -196,7 +205,7 @@ export function createContentIndexStorage(options) {
             manifest = parseManifest(raw);
         } catch (error) {
             // 文件不存在是最常见的情况（第一次用），不该刷警告。
-            manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
+            manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0};
         }
         return manifest;
     }
@@ -240,6 +249,8 @@ export function createContentIndexStorage(options) {
     }
 
     async function writeManifest() {
+        const previousWriteAt = manifest.lastWriteAt || 0;
+        manifest.lastWriteAt = Date.now();
         try {
             await plugin.saveData(CONTENT_MANIFEST_NAME, {
                 schemaVersion: 1,
@@ -247,9 +258,11 @@ export function createContentIndexStorage(options) {
                 chars: manifest.chars,
                 bytes: manifest.bytes,
                 entries: manifest.entries,
+                lastWriteAt: manifest.lastWriteAt,
             });
             return true;
         } catch (error) {
+            manifest.lastWriteAt = previousWriteAt;
             warn("content-index-write", "写入正文索引清单失败：" +
                 String((error && error.message) || error).slice(0, 120));
             return false;
@@ -269,14 +282,15 @@ export function createContentIndexStorage(options) {
         }
     }
 
-    /** 读一个会话的正文片段。没存过、版本不对、文件坏了都返回 null。 */
-    async function getEntry(id) {
+    /** 读一个会话的正文片段。没存过、版本不对、范围不同、文件坏了都返回 null。 */
+    async function getEntry(id, scope = "text") {
         if (disposed || !isAlive() || !id) {
             return null;
         }
+        const normalizedScope = scope === "extended" ? "extended" : "text";
         const loaded = await readManifest();
         const meta = loaded.entries.find((item) => item.id === id);
-        if (!meta) {
+        if (!meta || (meta.scope || "text") !== normalizedScope) {
             return null;
         }
         let raw = null;
@@ -289,6 +303,9 @@ export function createContentIndexStorage(options) {
         }
         if (!isPlainObject(raw) || raw.parserVersion !== CONTENT_PARSER_VERSION) {
             discard(id);
+            return null;
+        }
+        if ((raw.scope === "extended" ? "extended" : "text") !== normalizedScope) {
             return null;
         }
         const segments = sanitizeSegments(raw.segments);
@@ -322,10 +339,12 @@ export function createContentIndexStorage(options) {
                 return false;
             }
             const chars = textChars(segments);
+            const scope = entry.scope === "extended" ? "extended" : "text";
             const record = {
                 schemaVersion: 1,
                 parserVersion: CONTENT_PARSER_VERSION,
                 id,
+                scope,
                 updatedAt: Number(entry.updatedAt) || 0,
                 revision: Number(entry.revision) || 0,
                 chars,
@@ -354,6 +373,7 @@ export function createContentIndexStorage(options) {
                 chars,
                 segments: segments.length,
                 lastUsed: Date.now(),
+                scope,
                 bytes,
             });
             loaded.chars += chars;
@@ -394,6 +414,13 @@ export function createContentIndexStorage(options) {
         if (disposed) {
             return true;
         }
+        // 范围切换或清除时可能正好有写盘任务在途：先等它们落完，
+        // 否则旧范围的条目可能在清空之后又写回来。
+        try {
+            await Promise.all(Array.from(writeChain.values()));
+        } catch (error) {
+            // 写失败的任务不阻塞清除。
+        }
         const loaded = await readManifest();
         const ids = loaded.entries.map((item) => item.id);
         for (const id of ids) {
@@ -403,7 +430,7 @@ export function createContentIndexStorage(options) {
                 // 单个条目删不掉不阻塞其余条目。
             }
         }
-        manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0};
+        manifest = {schemaVersion: 1, parserVersion: CONTENT_PARSER_VERSION, entries: [], chars: 0, bytes: 0, lastWriteAt: 0};
         try {
             await plugin.removeData(CONTENT_MANIFEST_NAME);
         } catch (error) {
@@ -454,6 +481,7 @@ export function createContentIndexStorage(options) {
             chars: loaded.chars,
             bytes: loaded.bytes,
             entries: loaded.entries,
+            lastWriteAt: loaded.lastWriteAt || 0,
         }));
         return {
             entries: loaded.entries.length,
@@ -461,6 +489,7 @@ export function createContentIndexStorage(options) {
             bytes: loaded.bytes,
             totalBytes: loaded.bytes + manifestBytes,
             loaded: manifestLoaded,
+            lastWriteAt: loaded.lastWriteAt || 0,
         };
     }
 
@@ -478,6 +507,6 @@ export function createContentIndexStorage(options) {
         diskStats,
         dispose,
         /** 测试与诊断用。 */
-        stats: () => ({entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded}),
+        stats: () => ({entries: manifest.entries.length, chars: manifest.chars, bytes: manifest.bytes, loaded: manifestLoaded, lastWriteAt: manifest.lastWriteAt || 0}),
     };
 }

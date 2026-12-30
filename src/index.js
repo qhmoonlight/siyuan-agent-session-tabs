@@ -13,6 +13,8 @@ import {Plugin, Menu, Dialog, showMessage, fetchPost} from "siyuan";
 
 import {
     API,
+    CLOSED_WATCH_INTERVAL,
+    CLOSED_WATCH_WINDOW,
     COMPLETION_NOTIFY_MODES,
     CONTENT_DISK_CHARS,
     CONTENT_DISK_ENTRIES,
@@ -77,6 +79,13 @@ export default class AgentSessionTabs extends Plugin {
         this.pinLocks = new Map();
         this.pickerOpen = false;
         this.findBar = null;
+        this.emptyResetting = false;
+        this.emptyResetPromise = null;
+        // 仅内存中的关闭守卫：关闭后的页签不允许被同步/恢复逻辑自动加回来，
+        // 只有用户明确从选择器/原生浮层重新打开时才清除。
+        this.closedTabIds = new Set();
+        this.closedWatchTimer = 0;
+        this.closedWatchUntil = 0;
         this.managerPromise = null;
         this.lastManagerResult = null;
         // 0.5.0：仅内存中的最近关闭页签撤销栈（不跨重启保留）。
@@ -107,7 +116,11 @@ export default class AgentSessionTabs extends Plugin {
             budgetEntries: CONTENT_DISK_ENTRIES,
         });
         this.contentIndex = createContentIndex({
-            repository: createContentRepository(this.requester, () => this.isAlive()),
+            repository: createContentRepository(
+                this.requester,
+                () => this.isAlive(),
+                () => this.settings.searchScope,
+            ),
             storage: this.contentStorage,
             // 传函数而不是值：设置面板改完立刻生效，不用重载插件。
             // 关掉之后既不再读盘也不再写盘，但已经攒着的那批会先落盘再停。
@@ -115,6 +128,7 @@ export default class AgentSessionTabs extends Plugin {
             isAlive: () => this.isAlive(),
             warn: (key, ...args) => this.warn("content-" + key, ...args),
             scanLimit: () => this.settings.contentScanLimit,
+            scopeSource: () => this.settings.searchScope,
         });
 
         this.adapter = createAgentPanelAdapter({
@@ -142,13 +156,7 @@ export default class AgentSessionTabs extends Plugin {
                 }
             },
             onCommit: (id) => {
-                this.openTab(id);
-                // 用户（或原生）已经自己切过了，重启恢复就别再插一手把人拽走。
-                this.markRestored();
-                this.queueSave(true);
-                if (this.tabBar) {
-                    this.tabBar.render(true);
-                }
+                this.onSwitchCommit(id);
             },
             onFailure: (reason) => {
                 if (reason === "unconfirmed" || reason === "switch-timeout") {
@@ -202,6 +210,11 @@ export default class AgentSessionTabs extends Plugin {
             this.observer.disconnect();
             this.observer = null;
         }
+        if (this.closedWatchTimer) {
+            window.clearTimeout(this.closedWatchTimer);
+            this.closedWatchTimer = 0;
+        }
+        this.closedWatchUntil = 0;
         if (this.tabBar) {
             this.tabBar.destroy();
             this.tabBar = null;
@@ -404,11 +417,32 @@ export default class AgentSessionTabs extends Plugin {
         return this.state.openTabs.includes(id);
     }
 
-    openTab(id) {
+    openTab(id, explicit) {
+        if (explicit) {
+            this.forgetClosedTab(id);
+        }
         if (!this.isOpen(id)) {
             this.state.openTabs.push(id);
         }
         this.setActiveTab(id);
+    }
+
+    /** 标记一个页签已关闭：同步、迟到提交和恢复都不得自动把它加回来。 */
+    markClosedTab(id) {
+        if (!(this.closedTabIds instanceof Set)) {
+            this.closedTabIds = new Set();
+        }
+        this.closedTabIds.add(id);
+    }
+
+    isClosedTab(id) {
+        return !!(id && this.closedTabIds instanceof Set && this.closedTabIds.has(id));
+    }
+
+    forgetClosedTab(id) {
+        if (this.closedTabIds instanceof Set) {
+            this.closedTabIds.delete(id);
+        }
     }
 
     /**
@@ -432,11 +466,280 @@ export default class AgentSessionTabs extends Plugin {
             return false;
         }
         this.state.openTabs.splice(index, 1);
+        this.markClosedTab(id);
         if (this.state.activeTabId === id) {
             // 关掉的正是当前页签：交给下一次同步去挑，别让重启时指向一个不存在的会话。
             this.state.activeTabId = "";
         }
         return true;
+    }
+
+    /**
+     * 原生面板当前真正显示的会话 id：原生实例优先（正文/滚动区由它驱动），
+     * 拿不到实例时退回插件活动页签，最后才看同步确认的 activeId。
+     */
+    currentDisplayedId() {
+        if (this.adapter && typeof this.adapter.instanceSessionId === "function") {
+            const nativeId = this.adapter.instanceSessionId();
+            if (nativeId) {
+                return nativeId;
+            }
+        }
+        return this.state.activeTabId || this.store.activeId || "";
+    }
+
+    /**
+     * 本次关闭的标签里，是否有正在显示（或插件仍认作活动）的会话。
+     * 非当前标签关闭时返回空串，调用方据此保持当前会话不动。
+     */
+    displayedClosedId(closedIds) {
+        const ids = new Set(closedIds);
+        const displayed = this.currentDisplayedId();
+        if (displayed && ids.has(displayed)) {
+            return displayed;
+        }
+        if (!displayed) {
+            const active = this.store.activeId;
+            if (active && ids.has(active)) {
+                return active;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 切换协调器确认切换后提交活动标签。
+     * 切换在飞时目标标签被关掉的情况下，迟到的提交绝不能把标签加回来；
+     * 当前内容还在已关闭会话上就重新选一个仍打开的标签，否则回空状态。
+     */
+    onSwitchCommit(id) {
+        if (!this.isOpen(id)) {
+            this.handleClosedActive(id);
+            return false;
+        }
+        this.openTab(id);
+        // 用户（或原生）已经自己切过了，重启恢复就别再插一手把人拽走。
+        this.markRestored();
+        this.queueSave(true);
+        if (this.tabBar) {
+            this.tabBar.render(true);
+        }
+        return true;
+    }
+
+    /**
+     * 同步/迟到提交发现原生仍停在已关闭的会话上：不要把它加回页签，
+     * 清掉指向它的活动记录，并切到仍打开的优先目标（待切换目标、当前页签、首个页签）。
+     * 一个打开的页签都没有时回到原生空状态。
+     */
+    handleClosedActive(closedId) {
+        if (!this.isAlive() || this.emptyResetting) {
+            return false;
+        }
+        const remaining = this.tabBar
+            ? this.tabBar.computeTabs()
+            : this.store.sessions.filter((session) => this.isOpen(session.id));
+        const store = this.store;
+        if (store.lastKnownSessionId === closedId) {
+            store.lastKnownSessionId = "";
+        }
+        if (store.activeId === closedId) {
+            store.activeId = "";
+        }
+        if (store.pendingSwitchId === closedId) {
+            store.cancelSwitch();
+        }
+        if (remaining.length === 0) {
+            void this.resetToEmptyState();
+            return false;
+        }
+        const pending = store.pendingSwitchId;
+        let target = "";
+        if (pending && pending !== closedId && this.isOpen(pending)) {
+            target = pending;
+        }
+        if (!target && this.state.activeTabId && this.state.activeTabId !== closedId &&
+            this.isOpen(this.state.activeTabId)) {
+            target = this.state.activeTabId;
+        }
+        if (!target) {
+            target = remaining[0].id;
+        }
+        const current = this.coordinator && this.coordinator.current;
+        if (current && current.id === target) {
+            return false;
+        }
+        void this.switchTo(target).then((ok) => {
+            if (!ok && this.isAlive()) {
+                void this.resetToEmptyState();
+            }
+        });
+        return true;
+    }
+
+    /**
+     * 关闭当前页签时，原生切换尚未完成，但选中态不应停在已消失的页签上。
+     * 先把活动页签和 store 的 activeId 预落到相邻目标，让高亮立即跟上；
+     * pending 保留给协调器跟踪，原生确认或失败后再由 commit/reset 收尾。
+     */
+    previewClosingTarget(id) {
+        if (!id || !this.isOpen(id)) {
+            return false;
+        }
+        this.state.activeTabId = id;
+        if (this.store && typeof this.store.previewActive === "function") {
+            this.store.previewActive(id);
+        }
+        if (this.tabBar) {
+            this.tabBar.render(false);
+        }
+        return true;
+    }
+
+    /**
+     * 关闭页签后短时间高频核对原生面板。
+     * 原生切换可能串行排队，在关闭之后才落到被关闭的会话上；
+     * 同时原生 sessionId 往往先于正文渲染完成，提前核对也能立刻提交活动标签，
+     * 不必等 250/750/1500/3000ms 的固定阶梯。
+     */
+    watchClosedTabs() {
+        if (!this.isAlive()) {
+            return;
+        }
+        this.closedWatchUntil = Date.now() + CLOSED_WATCH_WINDOW;
+        if (this.closedWatchTimer) {
+            return;
+        }
+        const schedule = typeof window !== "undefined" && typeof window.setTimeout === "function"
+            ? window.setTimeout.bind(window)
+            : setTimeout;
+        const tick = () => {
+            this.closedWatchTimer = 0;
+            if (!this.isAlive() || Date.now() >= this.closedWatchUntil) {
+                return;
+            }
+            if (this.tabBar && typeof this.tabBar.resolveActive === "function" && !this.emptyResetting) {
+                try {
+                    this.tabBar.resolveActive();
+                } catch (error) {
+                    this.warn("closed-watch", "关闭后核对当前会话失败：" + String(error && error.message || error));
+                }
+            }
+            if (!this.isAlive() || Date.now() >= this.closedWatchUntil) {
+                return;
+            }
+            this.closedWatchTimer = schedule(tick, CLOSED_WATCH_INTERVAL);
+            if (this.closedWatchTimer && typeof this.closedWatchTimer.unref === "function") {
+                this.closedWatchTimer.unref();
+            }
+        };
+        this.closedWatchTimer = schedule(tick, CLOSED_WATCH_INTERVAL);
+        if (this.closedWatchTimer && typeof this.closedWatchTimer.unref === "function") {
+            this.closedWatchTimer.unref();
+        }
+    }
+
+    /**
+     * 关闭页签后，如果被关掉的正是当前显示的会话，就把原生面板也切走：
+     * 还有打开的页签就切到相邻页签（优先右侧，末尾回退左侧）；
+     * 一个都不剩就回到原生新会话空状态，避免已关闭会话继续留在正文和滚动区里。
+     * 关闭的是非当前页签时不动当前会话。
+     */
+    settleClosedTabs(closedIds, tabsBefore, anchorId) {
+        if (!this.isAlive() || !Array.isArray(closedIds) || closedIds.length === 0) {
+            return;
+        }
+        this.watchClosedTabs();
+        const closed = new Set(closedIds);
+        const pending = this.store.pendingSwitchId;
+        const pendingClosed = !!pending && closed.has(pending);
+        // 正在切往的目标被关掉了：先作废这次切换，避免它迟到后把标签重新加回来。
+        if (pendingClosed && this.coordinator && typeof this.coordinator.invalidate === "function") {
+            this.coordinator.invalidate();
+        }
+        const remaining = this.tabBar
+            ? this.tabBar.computeTabs()
+            : this.store.sessions.filter((session) => this.isOpen(session.id));
+        if (remaining.length === 0) {
+            void this.resetToEmptyState();
+            return;
+        }
+        let anchor = anchorId || this.displayedClosedId(closedIds);
+        if (!anchor && pendingClosed) {
+            const displayed = this.currentDisplayedId();
+            const stillOpen = !!displayed && remaining.some((session) => session.id === displayed);
+            // 只有当前内容也已经不在打开页签里时才需要另选目标；否则取消切换、
+            // 留在仍然打开的当前会话即可。
+            if (!stillOpen) {
+                anchor = pending;
+            }
+        }
+        if (!anchor) {
+            return;
+        }
+        const previous = Array.isArray(tabsBefore) ? tabsBefore : [];
+        const index = previous.findIndex((session) => session.id === anchor);
+        const targetIndex = index < 0 ? 0 : Math.max(0, Math.min(index, remaining.length - 1));
+        const target = remaining[targetIndex];
+        if (!target) {
+            return;
+        }
+        this.previewClosingTarget(target.id);
+        void this.switchTo(target.id).then((ok) => {
+            if (!ok && this.isAlive()) {
+                void this.resetToEmptyState();
+            }
+        });
+    }
+
+    /**
+     * 没有可显示的页签时回到原生新会话空状态。
+     * 先让原生面板完成清空，成功后才清插件侧活动会话，避免同步周期把刚关闭的会话
+     * 又从原生 sessionId 认回来。等待期间设 emptyResetting 守卫，刷新/恢复不得
+     * 再把旧页签认回来；同时作废在飞的切换，防止迟到提交重开已关闭标签。
+     */
+    resetToEmptyState() {
+        if (!this.isAlive()) {
+            return Promise.resolve(false);
+        }
+        if (this.emptyResetPromise) {
+            return this.emptyResetPromise;
+        }
+        this.emptyResetting = true;
+        const tabsAtStart = this.state.openTabs.slice();
+        if (this.coordinator && typeof this.coordinator.invalidate === "function") {
+            this.coordinator.invalidate();
+        }
+        this.emptyResetPromise = (async () => {
+            let ok = false;
+            try {
+                ok = await this.adapter.openEmptyState();
+            } catch (error) {
+                this.warn("empty-state", "回到空状态失败：" + String(error && error.message || error));
+            }
+            if (!this.isAlive() || !ok) {
+                return false;
+            }
+            // 等原生清空的这段时间里如果用户又打开了新标签，不要把新的活动状态清掉。
+            if (this.state.openTabs.some((id) => !tabsAtStart.includes(id))) {
+                return false;
+            }
+            if (typeof this.store.resetActive === "function") {
+                this.store.resetActive();
+            }
+            if (this.state.activeTabId) {
+                this.setActiveTab("");
+            }
+            if (this.tabBar) {
+                this.tabBar.render(true);
+            }
+            this.queueSave(true);
+            return true;
+        })().finally(() => {
+            this.emptyResetting = false;
+            this.emptyResetPromise = null;
+        });
+        return this.emptyResetPromise;
     }
 
     /**
@@ -1141,6 +1444,7 @@ export default class AgentSessionTabs extends Plugin {
             }
             const index = Math.min(Math.max(Number(item.index) || 0, 0), this.state.openTabs.length);
             this.state.openTabs.splice(index, 0, item.id);
+            this.forgetClosedTab(item.id);
             restored += 1;
         }
         if (restored > 0) {
@@ -1165,7 +1469,7 @@ export default class AgentSessionTabs extends Plugin {
         }
         const added = !this.isOpen(id);
         if (added) {
-            this.openTab(id);
+            this.openTab(id, true);
         } else {
             this.setActiveTab(id);
         }
@@ -1183,6 +1487,8 @@ export default class AgentSessionTabs extends Plugin {
         if (!id || !this.isOpen(id)) {
             return;
         }
+        const anchorId = this.displayedClosedId([id]);
+        const tabsBefore = this.tabBar ? this.tabBar.computeTabs() : [];
         this.recordClosedBatch([id]);
         if (this.closeTab(id)) {
             this.store.markRead(id);
@@ -1190,6 +1496,7 @@ export default class AgentSessionTabs extends Plugin {
             if (this.tabBar) {
                 this.tabBar.render(false);
             }
+            this.settleClosedTabs([id], tabsBefore, anchorId);
         }
     }
 
@@ -1216,13 +1523,20 @@ export default class AgentSessionTabs extends Plugin {
         if (targets.length === 0) {
             return;
         }
+        const anchorId = this.displayedClosedId(targets.map((session) => session.id));
         this.recordClosedBatch(targets.map((session) => session.id));
+        const closedIds = [];
         for (const session of targets) {
-            this.closeTab(session.id);
+            if (this.closeTab(session.id)) {
+                closedIds.push(session.id);
+            }
         }
         this.queueSave(true);
         if (this.tabBar) {
             this.tabBar.render(true);
+        }
+        if (closedIds.length > 0) {
+            this.settleClosedTabs(closedIds, tabs, anchorId);
         }
         if (mode === "all") {
             showMessage(L.closeAllDone, 3000);

@@ -63,7 +63,7 @@ test("用例 1：A 还没确认时又选 B，最终只确认 B", async () => {
     });
 
     const first = coordinator.switchTo("s1");
-    // switchTo 把任务挂在串行链上，要等一个微任务它才真正发起原生调用。
+    // 原生调用在当前微任务内就会发起，等一个短定时器让它跑进 await。
     await new Promise((resolve) => setTimeout(resolve, 10));
     const second = coordinator.switchTo("s2");
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -75,6 +75,41 @@ test("用例 1：A 还没确认时又选 B，最终只确认 B", async () => {
     assert.equal(b, true);
     assert.deepEqual(events.committed.map((item) => item.id), ["s2"],
         "只允许提交最后一次选择的会话");
+});
+
+test("用例 1b：新请求不被尚未结束的旧原生切换阻塞", async () => {
+    let resolveA = null;
+    const calls = [];
+    const instance = {
+        switchSession: (id) => {
+            calls.push(id);
+            if (id === "s1") {
+                return new Promise((resolve) => {
+                    resolveA = resolve;
+                });
+            }
+            instance.sessionId = id;
+            return Promise.resolve();
+        },
+        sessionId: "",
+    };
+    const {coordinator, events} = makeHarness({
+        adapter: {findInstance: () => instance},
+    });
+
+    const first = coordinator.switchTo("s1");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = coordinator.switchTo("s2");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.deepEqual(calls, ["s1", "s2"], "新请求必须立即发起，不等旧请求完成");
+    assert.equal(instance.sessionId, "s2");
+    assert.deepEqual(events.committed.map((item) => item.id), ["s2"]);
+
+    resolveA();
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a, false);
+    assert.equal(b, true);
 });
 
 test("用例 2：旧请求在销毁后返回，不得改动任何状态", async () => {

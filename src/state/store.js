@@ -140,6 +140,39 @@ export class SessionStore {
     }
 
     /**
+     * 关闭当前页签时先把选中态预落到相邻目标。
+     *
+     * 原生切换仍要走完保存/加载/过渡，不能等它确认了才让标签栏有高亮；
+     * 这里只改 activeId/lastKnownSessionId，保留 pending 供协调器继续跟踪，
+     * 原生确认后由 commitActive 收尾，失败则由 resetActive 清掉。
+     */
+    previewActive(id) {
+        if (!id) {
+            return false;
+        }
+        const changed = this.activeId !== id;
+        this.activeId = id;
+        this.lastKnownSessionId = id;
+        return changed;
+    }
+
+    /**
+     * 清掉当前会话的活动状态，回到“没有可显示会话”的空状态。
+     *
+     * 关闭最后一个页签后由插件调用：此时原生面板已经切到新会话空状态，
+     * 这里把 activeId / lastKnownSessionId / pending 一并清掉，避免下一轮同步
+     * 又把刚关闭的会话认成当前会话。sessions、unread 等数据不动。
+     */
+    resetActive() {
+        const changed = !!(this.activeId || this.lastKnownSessionId || this.pendingSwitchId);
+        this.activeId = "";
+        this.lastKnownSessionId = "";
+        this.pendingSwitchId = "";
+        this.pendingSwitchAt = 0;
+        return changed;
+    }
+
+    /**
      * 记录一次「用户请求切换」。它只是请求，不改变 activeId。
      */
     requestSwitch(id) {

@@ -21,6 +21,9 @@ import {normalizeQuery, scoreCandidate, sortResults} from "../search/query.js";
 import {pickerDialogWidth, pickerItemHtml} from "./picker-view.js";
 
 const FILTERS = ["all", "running", "unread"];
+const PIN_FILTERS = ["all", "pinned", "unpinned"];
+const TIME_FILTERS = ["all", "today", "week", "month"];
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function openSessionPicker(context) {
     const L = context.plugin.L;
@@ -30,6 +33,8 @@ export function openSessionPicker(context) {
     const contentIndex = context.contentIndex || null;
 
     let filter = "all";
+    let pinFilter = "all";
+    let timeFilter = "all";
     let activeIndex = 0;
     let visible = [];
     let debounceTimer = 0;
@@ -66,6 +71,20 @@ export function openSessionPicker(context) {
                 ' data-filter="' + key + '" role="tab" aria-selected="' + (key === filter) + '">' +
                 escapeHtml(labelOf(L, key)) + "</button>").join("") +
             "</div>" +
+            '<div class="agent-tabs-picker__selects">' +
+            '<select class="b3-select fn__flex-center" data-role="pin-filter" aria-label="' +
+            escapeHtml(L.pickerPin || "") + '">' +
+            PIN_FILTERS.map((key) => '<option value="' + key + '"' +
+                (key === pinFilter ? " selected" : "") + ">" +
+                escapeHtml(pinLabelOf(L, key)) + "</option>").join("") +
+            "</select>" +
+            '<select class="b3-select fn__flex-center" data-role="time-filter" aria-label="' +
+            escapeHtml(L.pickerTime || "") + '">' +
+            TIME_FILTERS.map((key) => '<option value="' + key + '"' +
+                (key === timeFilter ? " selected" : "") + ">" +
+                escapeHtml(timeLabelOf(L, key)) + "</option>").join("") +
+            "</select>" +
+            "</div>" +
             // aria-live：刷新和管理的结果要让读屏也念出来，而不是只有视觉用户看得到。
             '<div class="agent-tabs-picker__status" data-role="status" aria-live="polite"></div>' +
             '<div class="agent-tabs-picker__list" data-role="list" role="listbox"' +
@@ -100,6 +119,29 @@ export function openSessionPicker(context) {
         return labels.pickerAll;
     }
 
+    function pinLabelOf(labels, key) {
+        if (key === "pinned") {
+            return labels.pickerPinned || "";
+        }
+        if (key === "unpinned") {
+            return labels.pickerUnpinned || "";
+        }
+        return labels.pickerPinAll || "";
+    }
+
+    function timeLabelOf(labels, key) {
+        if (key === "today") {
+            return labels.pickerTimeToday || "";
+        }
+        if (key === "week") {
+            return labels.pickerTimeWeek || "";
+        }
+        if (key === "month") {
+            return labels.pickerTimeMonth || "";
+        }
+        return labels.pickerTimeAll || "";
+    }
+
     function matches(session, keyword) {
         if (filter === "running" && !session.agentRunning) {
             return false;
@@ -107,10 +149,37 @@ export function openSessionPicker(context) {
         if (filter === "unread" && !store.isUnread(session.id)) {
             return false;
         }
+        if (pinFilter !== "all") {
+            const pinned = context.plugin.isPinned(session.id) || session.pinnedAt > 0;
+            if (pinFilter === "pinned" ? !pinned : pinned) {
+                return false;
+            }
+        }
+        if (!matchesTime(session)) {
+            return false;
+        }
         if (!keyword) {
             return true;
         }
         return (session.title || "").toLowerCase().includes(keyword);
+    }
+
+    /** 时间范围按会话的更新时间算：今天从本地零点起，近 N 天按滚动窗口。 */
+    function matchesTime(session, now = Date.now()) {
+        if (timeFilter === "all") {
+            return true;
+        }
+        const updatedAt = Number(session.updatedAt) || 0;
+        if (!updatedAt) {
+            return false;
+        }
+        if (timeFilter === "today") {
+            const start = new Date(now);
+            start.setHours(0, 0, 0, 0);
+            return updatedAt >= start.getTime();
+        }
+        const days = timeFilter === "week" ? 7 : 30;
+        return updatedAt >= now - days * DAY_MS;
     }
 
     /** 当前筛选下的候选集合。筛选先于正文扫描决定，正文只在这批里找。 */
@@ -160,6 +229,21 @@ export function openSessionPicker(context) {
         query = keyword;
         results = titleResults(keyword);
         activeIndex = 0;
+    }
+
+    /** 任一筛选条件变化后：作废旧查询、重算标题，必要时重跑正文搜索。 */
+    function applyFilterChange() {
+        activeIndex = 0;
+        // 筛选变了，候选集合就变了，之前那轮正文扫描的结果全部作废。
+        queryToken++;
+        const keyword = normalizeQuery(input.value || "");
+        resetToTitle(keyword);
+        scanning = false;
+        progress = null;
+        render();
+        if (keyword.length >= CONTENT_MIN_QUERY) {
+            startContentSearch(keyword);
+        }
     }
 
     /** 把反馈转成一句人话。total 是当前筛选下的结果数，用于「共 N 个结果」。 */
@@ -415,7 +499,7 @@ export function openSessionPicker(context) {
             return;
         }
         const session = entry.session;
-        context.plugin.openTab(session.id);
+        context.plugin.openTab(session.id, true);
         store.markRead(session.id);
         context.plugin.queueSave(true);
         // 带正文命中进来的，切换完成后在会话里定位到关键字：
@@ -557,6 +641,25 @@ export function openSessionPicker(context) {
         }
     });
 
+    root.addEventListener("change", (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target) {
+            return;
+        }
+        const role = target.getAttribute("data-role");
+        if (role === "pin-filter") {
+            pinFilter = PIN_FILTERS.includes(target.value) ? target.value : "all";
+            target.value = pinFilter;
+            applyFilterChange();
+            return;
+        }
+        if (role === "time-filter") {
+            timeFilter = TIME_FILTERS.includes(target.value) ? target.value : "all";
+            target.value = timeFilter;
+            applyFilterChange();
+        }
+    });
+
     root.addEventListener("click", (event) => {
         const target = event.target instanceof Element ? event.target : null;
         if (!target) {
@@ -568,17 +671,7 @@ export function openSessionPicker(context) {
             root.querySelectorAll("[data-filter]").forEach((btn) => {
                 btn.setAttribute("aria-selected", String(btn === filterBtn));
             });
-            activeIndex = 0;
-            // 筛选变了，候选集合就变了，之前那轮正文扫描的结果全部作废。
-            queryToken++;
-            const keyword = normalizeQuery(input.value || "");
-            resetToTitle(keyword);
-            scanning = false;
-            progress = null;
-            render();
-            if (keyword.length >= CONTENT_MIN_QUERY) {
-                startContentSearch(keyword);
-            }
+            applyFilterChange();
             return;
         }
         const actionBtn = target.closest("[data-action]");

@@ -5,8 +5,10 @@
  * 每页 100 条、只取元数据；正文用 getSession，一次一个会话、返回几 MB。
  * 两者生命周期和成本完全不同，混在一起会让每次标题搜索都顺带下载正文。
  *
- * 只提取用户与助手说的话。thinking、toolCalls、snapshot、confirm、question
+ * 默认只提取用户与助手说的话。thinking、toolCalls、snapshot、confirm、question
  * 都不进索引：它们不是「聊过什么」，而且占了响应体积的 90% 以上。
+ * 0.6.0 的扩展范围会额外提取工具输出（toolCalls[].result）与附件名，
+ * 由调用方明确选择范围后才启用。
  */
 import {API} from "../constants.js";
 
@@ -115,14 +117,92 @@ function segmentsFromHistory(history) {
 }
 
 /**
+ * 从一段 HTML 里取附件文件名。
+ *
+ * 扩展搜索范围只认真正的附件引用（assets/ 路径），不索引整段 blockHTML：
+ * 渲染后的 HTML 会把正文重复一遍，而且夹着大量标签与样式。
+ * 只从 src / href / data-href 属性里取，避免把普通正文里提到的路径误当附件。
+ */
+function attachmentNamesFromHtml(html) {
+    const names = [];
+    const pattern = /(?:src|href|data-href)\s*=\s*["']([^"']+)["']/gi;
+    let match;
+    while ((match = pattern.exec(html)) !== null) {
+        const value = String(match[1] || "").replace(/&amp;/g, "&");
+        const marker = "assets/";
+        const at = value.lastIndexOf(marker);
+        if (at < 0) {
+            continue;
+        }
+        let name = value.slice(at + marker.length).split(/[?#]/)[0];
+        try {
+            name = decodeURIComponent(name);
+        } catch (error) {
+            // 不是合法的百分号编码时按原文使用。
+        }
+        name = name.trim();
+        if (name) {
+            names.push(name);
+        }
+    }
+    return names;
+}
+
+/**
+ * 扩展范围：工具输出与附件名。
+ *
+ * 只从 assistant 条目的 toolCalls[].result 取工具输出（不取 arguments，
+ * 参数里可能有文件内容或提示词，超出"工具输出"的范围）；附件名从
+ * 条目的 blockHTML 属性里取，按文件名去重，同一附件只进索引一次。
+ * 默认范围不调用这里，所以既有索引内容与测试结果保持不变。
+ */
+function extendedSegmentsFromEntries(entries) {
+    const segments = [];
+    const seenAssets = new Set();
+    for (const entry of entries) {
+        if (!entry || typeof entry !== "object") {
+            continue;
+        }
+        const type = typeof entry.type === "string" ? entry.type : "";
+        const toolCalls = Array.isArray(entry.toolCalls) ? entry.toolCalls : [];
+        for (const call of toolCalls) {
+            if (!call || typeof call !== "object" || typeof call.result !== "string") {
+                continue;
+            }
+            const text = normalizeText(call.result);
+            if (text) {
+                segments.push({role: "assistant", text});
+            }
+        }
+        if (typeof entry.blockHTML !== "string") {
+            continue;
+        }
+        const names = [];
+        for (const name of attachmentNamesFromHtml(entry.blockHTML)) {
+            if (seenAssets.has(name)) {
+                continue;
+            }
+            seenAssets.add(name);
+            names.push(name);
+        }
+        if (names.length > 0) {
+            segments.push({role: type === "user" ? "user" : "assistant", text: names.join(" ")});
+        }
+    }
+    return segments;
+}
+
+/**
  * 把一次 getSession 的响应转成索引需要的形状。
  *
  * 返回 {segments, revision, updatedAt, unknowns}：
  * - segments 为 [{role, text}]，已折叠空白，可能为空数组；
  * - revision / updatedAt 从响应里取，取不到为 0；
  * - unknowns 是跳过的未知 entry 类型数量，进诊断用，不用来中断任何流程。
+ *
+ * scope 为 "extended" 时额外读取工具输出与附件名；默认 "text" 只读正文。
  */
-export function extractSegments(payload) {
+export function extractSegments(payload, scope = "text") {
     const data = payload && typeof payload === "object" ? payload : {};
     const entries = Array.isArray(data.entries) ? data.entries : [];
     const messages = Array.isArray(data.messages) ? data.messages : [];
@@ -134,6 +214,9 @@ export function extractSegments(payload) {
         const result = segmentsFromEntries(entries);
         segments = result.segments;
         unknowns = result.unknown;
+        if (scope === "extended") {
+            segments = segments.concat(extendedSegmentsFromEntries(entries));
+        }
     } else if (history.length > 0) {
         // 实测 3.8.12 的 getSession 返回里没有 messages，
         // 旧格式实际是 messageHistory（纯字符串数组），它才是 entries 之外的较新来源。
@@ -158,8 +241,9 @@ export function extractSegments(payload) {
  *
  * request 是 src/api/request.js 的 createRequester() 返回值，
  * isAlive 用来在插件卸载后丢弃迟到的响应。
+ * scopeSource 返回当前的搜索范围（"text" / "extended"）；fetch 的显式 scope 优先。
  */
-export function createContentRepository(request, isAlive) {
+export function createContentRepository(request, isAlive, scopeSource = () => "text") {
     return {
         /**
          * 读一个会话的正文。
@@ -167,7 +251,7 @@ export function createContentRepository(request, isAlive) {
          * 返回 {ok: true, segments, revision, updatedAt} 或 {ok: false, code, msg}。
          * 不改任何状态：缓存、去重、失效判断都在 content-index 里。
          */
-        async fetch(id) {
+        async fetch(id, scope) {
             if (typeof id !== "string" || !id) {
                 return {ok: false, code: 400, msg: "invalid id"};
             }
@@ -178,7 +262,9 @@ export function createContentRepository(request, isAlive) {
             if (!result || result.ok !== true) {
                 return {ok: false, code: (result && result.code) || -1, msg: (result && result.msg) || ""};
             }
-            const extracted = extractSegments(result.data);
+            const activeScope = scope !== undefined ? scope
+                : (typeof scopeSource === "function" ? scopeSource() : "text");
+            const extracted = extractSegments(result.data, activeScope === "extended" ? "extended" : "text");
             return Object.assign({ok: true}, extracted);
         },
     };
